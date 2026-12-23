@@ -1,0 +1,22 @@
+{
+  "name": "bus-ticketing-api-docs",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Static Swagger UI site for the Bus Ticketing API (independent of the Go backend).",
+  "type": "module",
+  "scripts": {
+    "lint": "npx --yes @redocly/cli@2.98.0 lint openapi.yaml",
+    "build": "node scripts/build.mjs",
+    "serve": "node scripts/serve.mjs",
+    "start": "npm run build && npm run serve"
+  },
+  "dependencies": {
+    "swagger-ui-dist": "5.36.0"
+  },
+  "devDependencies": {
+    "js-yaml": "5.6.1"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

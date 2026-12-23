@@ -1,0 +1,7 @@
+# Netlify: builds the static site only; the Go backend is never deployed here.
+[build]
+  command = "npm run build"
+  publish = "dist"
+
+[build.environment]
+  NODE_VERSION = "22"

@@ -1,0 +1,3465 @@
+openapi: 3.0.3
+info:
+  title: Bus Ticketing API
+  version: 1.0.0-draft.1
+  description: |
+    API of the Bus Ticketing system: route and stop lookup, ticket purchase with signed QR codes, and fleet administration.
+
+    **Status (2026-12-23).** Documented from the source code (`internal/*/handler.go`) and checked against the running docker compose stack; every example below is a real response with credentials replaced by placeholders.
+
+    | Module | Status |
+    |---|---|
+    | Auth, Routes, Stops, Orders, Tickets, payment webhook, payment-sim | Implemented and merged to `main` |
+    | Admin: Buses, Admin: POS devices | Implemented on branch `feature/18-admin-fleet` (task T18), **not merged yet** |
+    | POS scan `POST /pos/v1/scans` | Designed (design.md §4.5), **not implemented** (task T19); not in this file |
+
+    **Services.** nginx (`localhost:8888` in compose) routes `/api/` to app-api and `/pos/` to pos-api, and never routes `/internal/`. payment-sim and the webhook are reachable only on the docker network.
+
+    **Authentication.** `Authorization: Bearer <access_token>` on every app-api endpoint except register, login and refresh. Access tokens last 15 minutes; refresh tokens 30 days and rotate on use. Admin endpoints also need role `admin` in the token, so a role change takes effect when the current token expires.
+
+    **Conventions.**
+    - JSON UTF-8; times RFC 3339 in UTC; money as integers in minor units (VND).
+    - Errors: `{"error": {"code": "...", "message": "..."}}`. Unknown paths answer 404 `NOT_FOUND`, wrong methods 405 `METHOD_NOT_ALLOWED` with `Allow`.
+    - Request bodies must be a single JSON object; unknown fields are rejected (400 `BAD_REQUEST`). `Content-Type`, when set, must be `application/json` (415). Body limit 1 MiB (413).
+    - Every response carries `X-Request-ID` (an incoming well-formed value is reused).
+    - Resources the caller does not own answer 404, the same as missing ones.
+    - Pagination: offset (`page`, `page_size`) for routes, stops and admin lists; keyset (`cursor`) for tickets.
+    - No rate limiting is implemented. Login and registration apply back-pressure through a bounded hashing queue (503 + `Retry-After: 1`).
+  contact:
+    name: Bus Ticketing team
+servers:
+- url: http://localhost:8888
+  description: Local docker compose through nginx
+tags:
+- name: Auth
+  description: Registration, login, token refresh and logout.
+- name: Routes
+  description: Bus routes imported from GTFS.
+- name: Stops
+  description: 'Bus stops: search, nearby (PostGIS) and detail.'
+- name: Orders
+  description: Idempotent, timeout-safe ticket purchase.
+- name: Tickets
+  description: The caller's tickets and their QR codes.
+- name: 'Admin: Buses'
+  description: Buses and their route assignments (role admin). Branch feature/18-admin-fleet, not merged.
+- name: 'Admin: POS devices'
+  description: POS devices, API keys and locking (role admin). Branch feature/18-admin-fleet, not merged.
+- name: 'Internal: Payment webhook'
+  description: Signed callback from the payment gateway to app-api. Docker network only.
+- name: Payment gateway (payment-sim)
+  description: Fake payment gateway used in development and tests. Docker network only.
+- name: Health
+  description: Liveness and readiness of app-api and pos-api.
+paths:
+  /api/healthz:
+    get:
+      tags:
+      - Health
+      summary: app-api liveness
+      operationId: appHealthz
+      security: []
+      description: nginx maps `/api/healthz` to app-api `GET /healthz`. No dependency checks.
+      responses:
+        '200':
+          description: Process is alive.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+              examples:
+                ok:
+                  value:
+                    status: ok
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+  /api/readyz:
+    get:
+      tags:
+      - Health
+      summary: app-api readiness
+      operationId: appReadyz
+      security: []
+      description: 'nginx maps `/api/readyz` to app-api `GET /readyz`: pings the database with a 2 s timeout.'
+      responses:
+        '200':
+          description: Database answered within 2 s.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+              examples:
+                ready:
+                  value:
+                    status: ready
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '503':
+          description: Database not reachable.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                e:
+                  value:
+                    error:
+                      code: SERVICE_UNAVAILABLE
+                      message: database is not reachable
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+  /pos/healthz:
+    get:
+      tags:
+      - Health
+      summary: pos-api liveness
+      operationId: posHealthz
+      security: []
+      description: nginx maps `/pos/healthz` to pos-api `GET /healthz`. pos-api serves only the health endpoints so far; `POST
+        /pos/v1/scans` is designed (design.md §4.5) but not implemented (task T19).
+      responses:
+        '200':
+          description: Process is alive.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+              examples:
+                ok:
+                  value:
+                    status: ok
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+  /pos/readyz:
+    get:
+      tags:
+      - Health
+      summary: pos-api readiness
+      operationId: posReadyz
+      security: []
+      description: nginx maps `/pos/readyz` to pos-api `GET /readyz`.
+      responses:
+        '200':
+          description: Database answered within 2 s.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+              examples:
+                ready:
+                  value:
+                    status: ready
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '503':
+          description: Database not reachable.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                e:
+                  value:
+                    error:
+                      code: SERVICE_UNAVAILABLE
+                      message: database is not reachable
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+  /api/v1/auth/register:
+    post:
+      tags:
+      - Auth
+      summary: Register a user account
+      operationId: register
+      security: []
+      description: |-
+        Creates an account with role `user`. The admin role is never granted through the API (only the `create-admin` command).
+
+        Registration reveals that an email is taken (409); login does not reveal which emails exist.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegisterRequest'
+            example:
+              email: user@example.com
+              password: correct-horse-1
+              full_name: Nguyen Van A
+      responses:
+        '201':
+          description: Account created.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/User'
+              examples:
+                created:
+                  value:
+                    id: 14
+                    email: user@example.com
+                    full_name: Nguyen Van A
+                    role: user
+                    created_at: '2026-12-23T02:29:57.059808Z'
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '400':
+          $ref: '#/components/responses/BadRequestBody'
+        '409':
+          description: Email already registered.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                register_409:
+                  summary: EMAIL_ALREADY_REGISTERED
+                  value:
+                    error:
+                      code: EMAIL_ALREADY_REGISTERED
+                      message: an account with this email already exists
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '503':
+          description: Password hashing queue is full. Retry after the `Retry-After` seconds.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                busy:
+                  value:
+                    error:
+                      code: SERVICE_UNAVAILABLE
+                      message: the server is busy, retry shortly
+          headers:
+            Retry-After:
+              $ref: '#/components/headers/RetryAfter1'
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/auth/login:
+    post:
+      tags:
+      - Auth
+      summary: Log in
+      operationId: login
+      security: []
+      description: Verifies the password with argon2id in a bounded worker pool. An unknown email still runs one hash, so
+        timing does not reveal which emails exist. `ACCOUNT_DISABLED` is returned only after the right password. A hash with
+        old parameters is rehashed on success.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+            example:
+              email: user@example.com
+              password: correct-horse-1
+      responses:
+        '200':
+          description: Session opened.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Session'
+              examples:
+                session:
+                  value:
+                    access_token: v1.eyJzdWIiOjE0LCJyb2xlIjoidXNlciIsImlhdCI6MTc5ODA3NDE5NywiZXhwIjoxNzk4MDc1MDk3fQ.<hmac-sha256-base64url>
+                    token_type: Bearer
+                    expires_in: 900
+                    refresh_token: <43-character base64url refresh token>
+                    refresh_expires_in: 2592000
+                    user:
+                      id: 14
+                      email: user@example.com
+                      full_name: Nguyen Van A
+                      role: user
+                      created_at: '2026-12-23T02:29:57.059808Z'
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '400':
+          $ref: '#/components/responses/BadRequestBody'
+        '401':
+          description: Wrong email or password.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                login_401:
+                  summary: INVALID_CREDENTIALS
+                  value:
+                    error:
+                      code: INVALID_CREDENTIALS
+                      message: email or password is incorrect
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '403':
+          description: Account disabled (users.status = disabled).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                disabled:
+                  value:
+                    error:
+                      code: ACCOUNT_DISABLED
+                      message: this account is disabled
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '503':
+          description: Password hashing queue is full.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                busy:
+                  value:
+                    error:
+                      code: SERVICE_UNAVAILABLE
+                      message: the server is busy, retry shortly
+          headers:
+            Retry-After:
+              $ref: '#/components/headers/RetryAfter1'
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/auth/refresh:
+    post:
+      tags:
+      - Auth
+      summary: Rotate the refresh token
+      operationId: refresh
+      security: []
+      description: |-
+        Exchanges a refresh token for a new access token **and a new refresh token**; the old refresh token is revoked in the same conditional UPDATE, so of concurrent refreshes with one token exactly one succeeds.
+
+        **Reuse detection:** presenting an already revoked token is treated as theft and revokes every session of its owner.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RefreshTokenRequest'
+      responses:
+        '200':
+          description: New session tokens.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Session'
+              examples:
+                session:
+                  value:
+                    access_token: v1.eyJzdWIiOjE0LCJyb2xlIjoidXNlciIsImlhdCI6MTc5ODA3NDE5NywiZXhwIjoxNzk4MDc1MDk3fQ.<hmac-sha256-base64url>
+                    token_type: Bearer
+                    expires_in: 900
+                    refresh_token: <43-character base64url refresh token>
+                    refresh_expires_in: 2592000
+                    user:
+                      id: 14
+                      email: user@example.com
+                      full_name: Nguyen Van A
+                      role: user
+                      created_at: '2026-12-23T02:29:57.059808Z'
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '400':
+          $ref: '#/components/responses/BadRequestBody'
+        '401':
+          description: Refresh token unknown, expired or revoked.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                refresh_401:
+                  summary: INVALID_REFRESH_TOKEN
+                  value:
+                    error:
+                      code: INVALID_REFRESH_TOKEN
+                      message: refresh token is invalid, expired or revoked; log in again
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/auth/logout:
+    post:
+      tags:
+      - Auth
+      summary: Log out (revoke a refresh token)
+      operationId: logout
+      security:
+      - bearerAuth: []
+      description: 'Revokes one refresh token of the calling user. Idempotent: an unknown, foreign or already revoked token
+        also answers 204. The access token stays valid until it expires (at most `AUTH_ACCESS_TTL`).'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RefreshTokenRequest'
+      responses:
+        '204':
+          description: Revoked (or nothing to revoke).
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '400':
+          $ref: '#/components/responses/BadRequestBody'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/routes:
+    get:
+      tags:
+      - Routes
+      summary: List or search routes
+      operationId: listRoutes
+      security:
+      - bearerAuth: []
+      description: |-
+        Without `q`: every route in **natural code order** (leading number first, so 4 < 20 < 102; then code, then id; codes without a number last).
+
+        With `q`: accent-insensitive search on code and name. The query is folded like the stored `search_text` (NFC, accents removed, `đ`→`d`, lowercase). A route matches when every word occurs in any order, or by trigram word similarity (tolerates typos). Ranking: exact code, code prefix, whole query as a phrase, every word as a whole word, other matches; then similarity, then natural code order. LIKE/regex characters are literal.
+
+        Offset pagination (`page`, `page_size`); the table holds hundreds of rows.
+      parameters:
+      - name: q
+        in: query
+        required: false
+        schema:
+          type: string
+          maxLength: 100
+        description: Search text (code or name), at most 100 characters.
+        example: chợ lớn
+      - $ref: '#/components/parameters/Page'
+      - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: A page of routes.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RouteList'
+              examples:
+                list:
+                  summary: page=1&page_size=2
+                  value:
+                    items:
+                    - id: 1
+                      code: '1'
+                      name: Bến Thành - Bến xe buýt Chợ Lớn
+                      fare:
+                        amount: 7000
+                        currency: VND
+                      service_hours:
+                        start: 05:00
+                        end: '21:00'
+                    - id: 20
+                      code: '4'
+                      name: Bến Thành - Cộng Hòa - Bến xe An Sương
+                      fare:
+                        amount: 7000
+                        currency: VND
+                      service_hours:
+                        start: 05:00
+                        end: '21:00'
+                    page: 1
+                    page_size: 2
+                    total: 30
+                search:
+                  summary: q=chợ lớn&page_size=2
+                  value:
+                    items:
+                    - id: 1
+                      code: '1'
+                      name: Bến Thành - Bến xe buýt Chợ Lớn
+                      fare:
+                        amount: 7000
+                        currency: VND
+                      service_hours:
+                        start: 05:00
+                        end: '21:00'
+                    - id: 23
+                      code: '6'
+                      name: Bến xe buýt Chợ Lớn - Đại học Nông Lâm
+                      fare:
+                        amount: 7000
+                        currency: VND
+                      service_hours:
+                        start: 05:00
+                        end: '21:00'
+                    page: 1
+                    page_size: 2
+                    total: 9
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlPrivate60'
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '400':
+          description: Invalid `page`, `page_size` or `q`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                routes_400:
+                  summary: VALIDATION_ERROR
+                  value:
+                    error:
+                      code: VALIDATION_ERROR
+                      message: page_size must be between 1 and 100
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/routes/{id}:
+    get:
+      tags:
+      - Routes
+      summary: Route detail with stops per direction
+      operationId: getRoute
+      security:
+      - bearerAuth: []
+      description: Route info plus its directions, each with the stops in order (`route_stops`). Only the directions that
+        exist are returned. A malformed id is the same 404 as a missing one.
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: integer
+          format: int64
+          minimum: 1
+        example: 1
+      responses:
+        '200':
+          description: Route detail (example trimmed to 3 stops per direction).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RouteDetail'
+              examples:
+                route:
+                  value:
+                    id: 1
+                    code: '1'
+                    name: Bến Thành - Bến xe buýt Chợ Lớn
+                    fare:
+                      amount: 7000
+                      currency: VND
+                    service_hours:
+                      start: 05:00
+                      end: '21:00'
+                    directions:
+                    - direction: 0
+                      from: Công Trường Mê Linh
+                      to: Bến xe buýt Chợ Lớn
+                      stops:
+                      - sequence: 1
+                        id: 1007
+                        name: Công Trường Mê Linh
+                        address: Công trường Mê Linh Thi Sách, Phường Bến Nghé
+                        lat: 10.77679
+                        lon: 106.705856
+                      - sequence: 2
+                        id: 1931
+                        name: Bến Bạch Đằng
+                        address: 21 Tôn Đức Thắng, Phường Sài Gòn
+                        lat: 10.773299
+                        lon: 106.706359
+                      - sequence: 28
+                        id: 1954
+                        name: Bến xe buýt Chợ Lớn
+                        address: GA HKXB CHO LON Lê Quang Sung, Phường Chợ Lớn
+                        lat: 10.751253
+                        lon: 106.652565
+                    - direction: 1
+                      from: Bến xe buýt Chợ Lớn
+                      to: Công Trường Mê Linh
+                      stops:
+                      - sequence: 1
+                        id: 1954
+                        name: Bến xe buýt Chợ Lớn
+                        address: GA HKXB CHO LON Lê Quang Sung, Phường Chợ Lớn
+                        lat: 10.751253
+                        lon: 106.652565
+                      - sequence: 2
+                        id: 628
+                        name: Tháp Mười
+                        address: 13C-13D Tháp Mười, Phường Bình Tây
+                        lat: 10.750326
+                        lon: 106.653036
+                      - sequence: 33
+                        id: 1007
+                        name: Công Trường Mê Linh
+                        address: Công trường Mê Linh Thi Sách, Phường Bến Nghé
+                        lat: 10.77679
+                        lon: 106.705856
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlPrivate60'
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Unknown or malformed route id.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                route_404:
+                  summary: ROUTE_NOT_FOUND
+                  value:
+                    error:
+                      code: ROUTE_NOT_FOUND
+                      message: route not found
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/stops:
+    get:
+      tags:
+      - Stops
+      summary: List or search stops by name
+      operationId: listStops
+      security:
+      - bearerAuth: []
+      description: 'Same folding and matching as route search, on the stop name only. Ranking: exact name, phrase, every word
+        as a whole word, other; then similarity, then (name, id). Without `q`, ordered by (name, id).'
+      parameters:
+      - name: q
+        in: query
+        required: false
+        schema:
+          type: string
+          maxLength: 100
+        description: Stop name, at most 100 characters.
+        example: bến thành
+      - $ref: '#/components/parameters/Page'
+      - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: A page of stops.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StopList'
+              examples:
+                search:
+                  summary: q=bến thành&page_size=2
+                  value:
+                    items:
+                    - id: 311
+                      name: Bến xe buýt Hiệp Thành
+                      address: BẾN XE BUÝT HIỆP THÀNH Hiệp Thành 17, Phường Tân Thới Hiệp
+                      lat: 10.877756
+                      lon: 106.641739
+                    - id: 1766
+                      name: Bến xe Văn Thánh
+                      address: BX Văn Thánh Điện Biên Phủ, Phường 01
+                      lat: 10.801317
+                      lon: 106.717501
+                    page: 1
+                    page_size: 2
+                    total: 90
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlPrivate60'
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '400':
+          description: Invalid `page`, `page_size` or `q`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                routes_400:
+                  summary: VALIDATION_ERROR
+                  value:
+                    error:
+                      code: VALIDATION_ERROR
+                      message: page_size must be between 1 and 100
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/stops/nearby:
+    get:
+      tags:
+      - Stops
+      summary: Stops near a coordinate
+      operationId: nearbyStops
+      security:
+      - bearerAuth: []
+      description: 'Stops within `radius_m` of the point (PostGIS `ST_DWithin` on a GiST index), nearest first, ties by id.
+        Not cached: the answer depends on the caller''s position.'
+      parameters:
+      - name: lat
+        in: query
+        required: true
+        schema:
+          type: number
+          format: double
+          minimum: -90
+          maximum: 90
+        example: 10.877756
+      - name: lon
+        in: query
+        required: true
+        schema:
+          type: number
+          format: double
+          minimum: -180
+          maximum: 180
+        example: 106.641739
+      - name: radius_m
+        in: query
+        required: false
+        description: Search radius in metres, 1–5000. Default 500.
+        schema:
+          type: number
+          minimum: 1
+          maximum: 5000
+          default: 500
+      - name: limit
+        in: query
+        required: false
+        description: Maximum stops, 1–100. Default 20.
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 100
+          default: 20
+      responses:
+        '200':
+          description: Nearby stops.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NearbyStopList'
+              examples:
+                nearby:
+                  summary: radius_m=300&limit=2
+                  value:
+                    items:
+                    - id: 311
+                      name: Bến xe buýt Hiệp Thành
+                      address: BẾN XE BUÝT HIỆP THÀNH Hiệp Thành 17, Phường Tân Thới Hiệp
+                      lat: 10.877756
+                      lon: 106.641739
+                      distance_m: 0
+                    - id: 351
+                      name: Hiệp Thành 31
+                      address: 28A Nguyễn Ảnh Thủ, Phường Tân Thới Hiệp
+                      lat: 10.876739
+                      lon: 106.643965
+                      distance_m: 268
+                    radius_m: 300
+                    limit: 2
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '400':
+          description: Missing or out-of-range `lat`/`lon`, or invalid `radius_m`/`limit`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                nearby_400:
+                  summary: VALIDATION_ERROR
+                  value:
+                    error:
+                      code: VALIDATION_ERROR
+                      message: lat must be between -90 and 90
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/stops/{id}:
+    get:
+      tags:
+      - Stops
+      summary: Stop detail with the routes serving it
+      operationId: getStop
+      security:
+      - bearerAuth: []
+      description: Stop info plus every route that calls at it (`route_stops`), in natural code order, with the directions
+        that call there.
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: integer
+          format: int64
+          minimum: 1
+        example: 311
+      responses:
+        '200':
+          description: Stop detail.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StopDetail'
+              examples:
+                stop:
+                  value:
+                    id: 311
+                    name: Bến xe buýt Hiệp Thành
+                    address: BẾN XE BUÝT HIỆP THÀNH Hiệp Thành 17, Phường Tân Thới Hiệp
+                    lat: 10.877756
+                    lon: 106.641739
+                    routes:
+                    - id: 16
+                      code: '146'
+                      name: Bến xe Miền Đông - Chợ Hiệp Thành
+                      directions:
+                      - 0
+                      - 1
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlPrivate60'
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Unknown or malformed stop id.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                stop_404:
+                  summary: STOP_NOT_FOUND
+                  value:
+                    error:
+                      code: STOP_NOT_FOUND
+                      message: stop not found
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/orders:
+    post:
+      tags:
+      - Orders
+      summary: Buy a ticket (idempotent)
+      operationId: createOrder
+      security:
+      - bearerAuth: []
+      description: |-
+        Creates a `pending` order for the route at its current fare, charges it through the payment gateway (3 s timeout) and, on success, issues the ticket.
+
+        **Idempotency:** the same user + `Idempotency-Key` always means the same purchase. A replay with the same body returns the current state of the existing order with the status mapping below and never charges twice; another body gives 422. The key is checked before the route, so an unknown route with a known key is 422, with a new key 404.
+
+        | Order status | HTTP | Body |
+        |---|---|---|
+        | paid | 201 | order, ticket, QR |
+        | pending (gateway timed out) | 202 + `Retry-After: 3` | order; poll GET /orders/{id} |
+        | failed | 402 `PAYMENT_FAILED` | error + order; retry with a new key |
+        | expired | 402 `ORDER_EXPIRED` | error + order; no money was taken |
+
+        A pending order is settled later by the payment webhook or by the reconciler (every 10 s; expires after 15 min when the gateway has no charge). All paths share one `markPaid`, so an order gets at most one ticket.
+
+        In development (`ORDER_FORWARD_SIM_OUTCOME=true`, the compose default) the `X-Sim-Outcome` header is forwarded to payment-sim.
+      parameters:
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - name: X-Sim-Outcome
+        in: header
+        required: false
+        description: 'Development only: forces the payment-sim outcome of a new charge. Ignored unless ORDER_FORWARD_SIM_OUTCOME=true.'
+        schema:
+          type: string
+          enum:
+          - success
+          - fail
+          - timeout_before
+          - timeout_after
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateOrderRequest'
+            example:
+              route_id: 1
+      responses:
+        '201':
+          description: Paid; the ticket is issued. Also the answer to a replay of a paid order.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrderResult'
+              examples:
+                paid:
+                  value:
+                    order:
+                      id: 01a2a0bb-e27c-7ed6-9f9a-3ec0c5d101a6
+                      status: paid
+                      route_id: 1
+                      amount: 7000
+                      currency: VND
+                      created_at: '2026-12-23T02:29:57.501371Z'
+                      paid_at: '2026-12-23T02:29:57.51791Z'
+                    ticket:
+                      id: 01a2a0bb-e28d-7de0-9e43-8a9717ad76c0
+                      status: unused
+                      route_id: 1
+                      price: 7000
+                      currency: VND
+                      issued_at: '2026-12-23T02:29:57.51791Z'
+                      expires_at: '2026-12-30T02:29:57.51791Z'
+                      used_at: null
+                    qr_content: BT1.AQEBoqC74o194J5DipcXrXbA.<86-character base64url Ed25519 signature>
+                    qr_png_base64: iVBORw0KGgoAAAANSUhEUgAAAUAAAAFAAQMAAAD3... (base64 PNG, truncated)
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '202':
+          description: Gateway did not answer in time; the order is pending.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrderResult'
+              examples:
+                pending:
+                  value:
+                    order:
+                      id: 01a2a0bb-e2db-7bd3-928e-f8138f202421
+                      status: pending
+                      route_id: 1
+                      amount: 7000
+                      currency: VND
+                      created_at: '2026-12-23T02:29:57.595875Z'
+                      paid_at: null
+          headers:
+            Retry-After:
+              $ref: '#/components/headers/RetryAfter3'
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '400':
+          description: Missing or invalid `Idempotency-Key`, invalid body, or `route_id` not positive.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                no_key:
+                  summary: VALIDATION_ERROR
+                  value:
+                    error:
+                      code: VALIDATION_ERROR
+                      message: Idempotency-Key header is required
+                unknown_field:
+                  summary: BAD_REQUEST
+                  value:
+                    error:
+                      code: BAD_REQUEST
+                      message: unknown field "amount"
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '402':
+          description: Payment failed or the order expired.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrderResult'
+              examples:
+                failed:
+                  summary: PAYMENT_FAILED
+                  value:
+                    error:
+                      code: PAYMENT_FAILED
+                      message: payment failed; retry with a new Idempotency-Key
+                    order:
+                      id: 01a2a0bb-e2cc-7452-9e17-a1d3ad1fd48d
+                      status: failed
+                      route_id: 1
+                      amount: 7000
+                      currency: VND
+                      failure_reason: payment declined by the gateway
+                      created_at: '2026-12-23T02:29:57.580403Z'
+                      paid_at: null
+                expired:
+                  summary: ORDER_EXPIRED
+                  value:
+                    error:
+                      code: ORDER_EXPIRED
+                      message: payment was not completed in time and no money was taken; retry with a new Idempotency-Key
+                    order:
+                      id: 01a2a0bb-e2db-7bd3-928e-f8138f202421
+                      status: expired
+                      route_id: 1
+                      amount: 7000
+                      currency: VND
+                      created_at: '2026-12-23T02:29:57.595875Z'
+                      paid_at: null
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '404':
+          description: Route does not exist (new key only).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                order_404_route:
+                  summary: ROUTE_NOT_FOUND
+                  value:
+                    error:
+                      code: ROUTE_NOT_FOUND
+                      message: route not found
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '422':
+          description: This Idempotency-Key was already used with a different body.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                reused:
+                  value:
+                    error:
+                      code: IDEMPOTENCY_KEY_REUSED
+                      message: this Idempotency-Key was already used for a different request
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/orders/{id}:
+    get:
+      tags:
+      - Orders
+      summary: Order status (poll after 202)
+      operationId: getOrder
+      security:
+      - bearerAuth: []
+      description: Same body as POST /orders, always with status 200 and without `error`, whatever the order status. Only
+        the owner sees an order; another user's, a missing or a malformed id is 404.
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+        example: 01a2a0bb-e27c-7ed6-9f9a-3ec0c5d101a6
+      responses:
+        '200':
+          description: Current order state.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrderResult'
+              examples:
+                paid:
+                  value:
+                    order:
+                      id: 01a2a0bb-e27c-7ed6-9f9a-3ec0c5d101a6
+                      status: paid
+                      route_id: 1
+                      amount: 7000
+                      currency: VND
+                      created_at: '2026-12-23T02:29:57.501371Z'
+                      paid_at: '2026-12-23T02:29:57.51791Z'
+                    ticket:
+                      id: 01a2a0bb-e28d-7de0-9e43-8a9717ad76c0
+                      status: unused
+                      route_id: 1
+                      price: 7000
+                      currency: VND
+                      issued_at: '2026-12-23T02:29:57.51791Z'
+                      expires_at: '2026-12-30T02:29:57.51791Z'
+                      used_at: null
+                    qr_content: BT1.AQEBoqC74o194J5DipcXrXbA.<86-character base64url Ed25519 signature>
+                    qr_png_base64: iVBORw0KGgoAAAANSUhEUgAAAUAAAAFAAQMAAAD3... (base64 PNG, truncated)
+                failed:
+                  value:
+                    order:
+                      id: 01a2a0bb-e2cc-7452-9e17-a1d3ad1fd48d
+                      status: failed
+                      route_id: 1
+                      amount: 7000
+                      currency: VND
+                      failure_reason: payment declined by the gateway
+                      created_at: '2026-12-23T02:29:57.580403Z'
+                      paid_at: null
+                pending:
+                  value:
+                    order:
+                      id: 01a2a0bb-e2db-7bd3-928e-f8138f202421
+                      status: pending
+                      route_id: 1
+                      amount: 7000
+                      currency: VND
+                      created_at: '2026-12-23T02:29:57.595875Z'
+                      paid_at: null
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Not found or not yours.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                order_get_404:
+                  summary: ORDER_NOT_FOUND
+                  value:
+                    error:
+                      code: ORDER_NOT_FOUND
+                      message: order not found
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/tickets:
+    get:
+      tags:
+      - Tickets
+      summary: My tickets (keyset pagination)
+      operationId: listTickets
+      security:
+      - bearerAuth: []
+      description: |-
+        The caller's tickets, newest first (`issued_at DESC, id DESC`, index `tickets_user_issued_idx`).
+
+        **Keyset pagination:** pass `next_cursor` from the previous page as `cursor`. The cursor is opaque (base64url of the last ticket's issued_at in µs and id), so each page is one index range scan whatever its depth.
+
+        **Filter:** `status` is evaluated in SQL at one server time for the whole page; it filters the scan, so a page may read the user's tickets of other statuses between matches.
+      parameters:
+      - name: status
+        in: query
+        required: false
+        description: 'Filter by derived status. Default: all.'
+        schema:
+          type: string
+          enum:
+          - unused
+          - used
+          - expired
+      - name: cursor
+        in: query
+        required: false
+        description: '`next_cursor` of the previous page.'
+        schema:
+          type: string
+      - name: limit
+        in: query
+        required: false
+        description: 1–100, default 20. A leading `+` is rejected.
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 100
+          default: 20
+      responses:
+        '200':
+          description: A page of tickets.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TicketList'
+              examples:
+                page:
+                  summary: limit=1
+                  value:
+                    items:
+                    - id: 01a2a0bb-e28d-7de0-9e43-8a9717ad76c0
+                      order_id: 01a2a0bb-e27c-7ed6-9f9a-3ec0c5d101a6
+                      status: unused
+                      route:
+                        id: 1
+                        code: '1'
+                        name: Bến Thành - Bến xe buýt Chợ Lớn
+                      price: 7000
+                      currency: VND
+                      issued_at: '2026-12-23T02:29:57.51791Z'
+                      expires_at: '2026-12-30T02:29:57.51791Z'
+                      used_at: null
+                    next_cursor: null
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '400':
+          description: Invalid `status`, `cursor` or `limit`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                status:
+                  value:
+                    error:
+                      code: VALIDATION_ERROR
+                      message: status must be one of unused, used, expired
+                cursor:
+                  value:
+                    error:
+                      code: VALIDATION_ERROR
+                      message: cursor is invalid
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/tickets/{id}:
+    get:
+      tags:
+      - Tickets
+      summary: Ticket detail
+      operationId: getTicket
+      security:
+      - bearerAuth: []
+      description: Ticket with its order id and route. Another user's ticket, a missing one and a malformed id are all 404.
+      parameters:
+      - name: id
+        in: path
+        required: true
+        description: Ticket id in canonical form (36 lowercase characters). Any other form is 404.
+        schema:
+          type: string
+          format: uuid
+        example: 01a2a0bb-e28d-7de0-9e43-8a9717ad76c0
+      responses:
+        '200':
+          description: Ticket.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Ticket'
+              examples:
+                ticket:
+                  value:
+                    id: 01a2a0bb-e28d-7de0-9e43-8a9717ad76c0
+                    order_id: 01a2a0bb-e27c-7ed6-9f9a-3ec0c5d101a6
+                    status: unused
+                    route:
+                      id: 1
+                      code: '1'
+                      name: Bến Thành - Bến xe buýt Chợ Lớn
+                    price: 7000
+                    currency: VND
+                    issued_at: '2026-12-23T02:29:57.51791Z'
+                    expires_at: '2026-12-30T02:29:57.51791Z'
+                    used_at: null
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Not found or not yours.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                ticket_404:
+                  summary: TICKET_NOT_FOUND
+                  value:
+                    error:
+                      code: TICKET_NOT_FOUND
+                      message: ticket not found
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/tickets/{id}/qr:
+    get:
+      tags:
+      - Tickets
+      summary: QR code of an unused ticket
+      operationId: getTicketQR
+      security:
+      - bearerAuth: []
+      description: The QR string and its PNG, only while the ticket is unused and not expired. The QR is regenerated on each
+        request (the same ticket and key always give the same string); nothing is stored. It holds only the ticket id, signed
+        with Ed25519; route, expiry and status are read from the database at scan time.
+      parameters:
+      - name: id
+        in: path
+        required: true
+        description: Ticket id in canonical form (36 lowercase characters). Any other form is 404.
+        schema:
+          type: string
+          format: uuid
+        example: 01a2a0bb-e28d-7de0-9e43-8a9717ad76c0
+      responses:
+        '200':
+          description: QR content and PNG.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TicketQR'
+              examples:
+                qr:
+                  value:
+                    qr_content: BT1.AQEBoqC74o194J5DipcXrXbA.<86-character base64url Ed25519 signature>
+                    qr_png_base64: iVBORw0KGgoAAAANSUhEUgAAAUAAAAFAAQMAAAD3... (base64 PNG, truncated)
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Not found or not yours.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                ticket_404:
+                  summary: TICKET_NOT_FOUND
+                  value:
+                    error:
+                      code: TICKET_NOT_FOUND
+                      message: ticket not found
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '409':
+          description: No QR for this ticket.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                used:
+                  summary: TICKET_ALREADY_USED
+                  value:
+                    error:
+                      code: TICKET_ALREADY_USED
+                      message: ticket has already been used; its QR code is no longer shown
+                expired:
+                  summary: TICKET_EXPIRED
+                  value:
+                    error:
+                      code: TICKET_EXPIRED
+                      message: ticket has expired; its QR code is no longer shown
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/tickets/{id}/qr.png:
+    get:
+      tags:
+      - Tickets
+      summary: QR code as a PNG image
+      operationId: getTicketQRPNG
+      security:
+      - bearerAuth: []
+      description: Same rules and errors as `/qr`, answered as `image/png` (320×320).
+      parameters:
+      - name: id
+        in: path
+        required: true
+        description: Ticket id in canonical form (36 lowercase characters). Any other form is 404.
+        schema:
+          type: string
+          format: uuid
+        example: 01a2a0bb-e28d-7de0-9e43-8a9717ad76c0
+      responses:
+        '200':
+          description: PNG image.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+          content:
+            image/png:
+              schema:
+                type: string
+                format: binary
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Not found or not yours.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                ticket_404:
+                  summary: TICKET_NOT_FOUND
+                  value:
+                    error:
+                      code: TICKET_NOT_FOUND
+                      message: ticket not found
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '409':
+          description: No QR for this ticket.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                used:
+                  summary: TICKET_ALREADY_USED
+                  value:
+                    error:
+                      code: TICKET_ALREADY_USED
+                      message: ticket has already been used; its QR code is no longer shown
+                expired:
+                  summary: TICKET_EXPIRED
+                  value:
+                    error:
+                      code: TICKET_EXPIRED
+                      message: ticket has expired; its QR code is no longer shown
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/admin/buses:
+    post:
+      tags:
+      - 'Admin: Buses'
+      summary: Create a bus
+      operationId: createBus
+      security:
+      - bearerAuth: []
+      description: |-
+        Creates an active bus. The plate is trimmed and upper-cased, so `51b-442.14` and `51B-442.14` are the same bus.
+
+        Requires an access token with role `admin` (401 without a valid token, 403 otherwise). Every admin answer is `Cache-Control: no-store`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateBusRequest'
+            example:
+              plate_number: 51b-442.14
+      responses:
+        '201':
+          description: Bus created.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Bus'
+              examples:
+                bus:
+                  value:
+                    id: 4
+                    plate_number: 51B-442.14
+                    status: active
+                    created_at: '2026-12-23T02:30:00.837515Z'
+                    assignment: null
+                    pos_device_code: null
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '400':
+          description: Invalid plate number.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                bus_create_400:
+                  summary: VALIDATION_ERROR
+                  value:
+                    error:
+                      code: VALIDATION_ERROR
+                      message: plate_number must be 1-20 characters
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '409':
+          description: Plate number already registered.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                bus_create_409:
+                  summary: PLATE_NUMBER_TAKEN
+                  value:
+                    error:
+                      code: PLATE_NUMBER_TAKEN
+                      message: a bus with this plate number already exists
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    get:
+      tags:
+      - 'Admin: Buses'
+      summary: List buses
+      operationId: listBuses
+      security:
+      - bearerAuth: []
+      description: |-
+        Buses with their current route assignment and POS device, ordered by id.
+
+        Requires an access token with role `admin` (401 without a valid token, 403 otherwise). Every admin answer is `Cache-Control: no-store`.
+      parameters:
+      - $ref: '#/components/parameters/Page'
+      - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: A page of buses.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BusList'
+              examples:
+                page:
+                  value:
+                    items:
+                    - id: 1
+                      plate_number: T17-SMOKE
+                      status: active
+                      created_at: '2026-12-23T01:51:14.105654Z'
+                      assignment: null
+                      pos_device_code: T17-SMOKE
+                    page: 1
+                    page_size: 1
+                    total: 3
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '400':
+          description: Invalid `page` or `page_size`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                e:
+                  value:
+                    error:
+                      code: VALIDATION_ERROR
+                      message: page_size must be between 1 and 100
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/admin/buses/{id}/assignment:
+    put:
+      tags:
+      - 'Admin: Buses'
+      summary: Assign a bus to a route
+      operationId: assignBus
+      security:
+      - bearerAuth: []
+      description: |-
+        In one transaction, ends the bus's current assignment (`ended_at = now()`) and opens a new one for the route. The partial unique index `bus_assignments_one_active_per_bus` guarantees at most one open assignment per bus. `created_by` is the calling admin.
+
+        Requires an access token with role `admin` (401 without a valid token, 403 otherwise). Every admin answer is `Cache-Control: no-store`.
+      parameters:
+      - name: id
+        in: path
+        required: true
+        description: Bus id (positive integer in canonical form; anything else is 404 BUS_NOT_FOUND).
+        schema:
+          type: integer
+          format: int64
+          minimum: 1
+        example: 4
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AssignBusRequest'
+            example:
+              route_id: 1
+      responses:
+        '200':
+          description: New current assignment.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AssignmentReply'
+              examples:
+                assignment:
+                  value:
+                    bus_id: 4
+                    route_id: 1
+                    route_code: '1'
+                    route_name: Bến Thành - Bến xe buýt Chợ Lớn
+                    started_at: '2026-12-23T02:30:00.848398Z'
+                    created_by: 13
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '400':
+          description: Invalid body or missing route_id.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                e:
+                  value:
+                    error:
+                      code: VALIDATION_ERROR
+                      message: route_id is required
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '404':
+          description: Unknown bus or route.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                bus:
+                  summary: BUS_NOT_FOUND
+                  value:
+                    error:
+                      code: BUS_NOT_FOUND
+                      message: bus not found
+                route:
+                  summary: ROUTE_NOT_FOUND
+                  value:
+                    error:
+                      code: ROUTE_NOT_FOUND
+                      message: route not found
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    delete:
+      tags:
+      - 'Admin: Buses'
+      summary: End the current assignment
+      operationId: endBusAssignment
+      security:
+      - bearerAuth: []
+      description: |-
+        Sets `ended_at = now()` on the bus's open assignment. The row is kept as history.
+
+        Requires an access token with role `admin` (401 without a valid token, 403 otherwise). Every admin answer is `Cache-Control: no-store`.
+      parameters:
+      - name: id
+        in: path
+        required: true
+        description: Bus id (positive integer in canonical form; anything else is 404 BUS_NOT_FOUND).
+        schema:
+          type: integer
+          format: int64
+          minimum: 1
+        example: 4
+      responses:
+        '204':
+          description: Assignment ended.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '404':
+          description: Unknown bus, or the bus has no open assignment.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                bus:
+                  summary: BUS_NOT_FOUND
+                  value:
+                    error:
+                      code: BUS_NOT_FOUND
+                      message: bus not found
+                none:
+                  summary: ASSIGNMENT_NOT_FOUND
+                  value:
+                    error:
+                      code: ASSIGNMENT_NOT_FOUND
+                      message: bus has no current route assignment
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/admin/pos-devices:
+    post:
+      tags:
+      - 'Admin: POS devices'
+      summary: Register a POS device
+      operationId: createPOSDevice
+      security:
+      - bearerAuth: []
+      description: |-
+        Creates an active POS device, optionally installed on a bus. The server generates a random 32-byte `api_key`, **returns it in this response only** and stores its SHA-256 (`pos_devices.api_key_hash`).
+
+        Requires an access token with role `admin` (401 without a valid token, 403 otherwise). Every admin answer is `Cache-Control: no-store`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreatePOSDeviceRequest'
+            example:
+              device_code: POS-001
+              bus_id: 4
+      responses:
+        '201':
+          description: Device created; keep the api_key, it cannot be read again.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CreatedPOSDevice'
+              examples:
+                created:
+                  value:
+                    id: 3
+                    device_code: POS-DOC-9BB3
+                    bus_id: 4
+                    plate_number: 51B-442.14
+                    status: active
+                    locked_at: null
+                    lock_reason: null
+                    created_at: '2026-12-23T02:30:00.887811Z'
+                    updated_at: '2026-12-23T02:30:00.887811Z'
+                    api_key: <43-character base64url API key, shown only in this response>
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '400':
+          description: Invalid device_code or bus_id.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                code:
+                  value:
+                    error:
+                      code: VALIDATION_ERROR
+                      message: 'device_code must be 1-32 characters: letters, digits, ''-'' or ''_'''
+                bus:
+                  value:
+                    error:
+                      code: VALIDATION_ERROR
+                      message: bus_id must be a bus id
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '404':
+          description: bus_id names no bus.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                bus:
+                  value:
+                    error:
+                      code: BUS_NOT_FOUND
+                      message: bus not found
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '409':
+          description: Device code taken, or the bus already has a device.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                code:
+                  summary: DEVICE_CODE_TAKEN
+                  value:
+                    error:
+                      code: DEVICE_CODE_TAKEN
+                      message: a POS device with this code already exists
+                bus:
+                  summary: BUS_HAS_POS_DEVICE
+                  value:
+                    error:
+                      code: BUS_HAS_POS_DEVICE
+                      message: this bus already has a POS device
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    get:
+      tags:
+      - 'Admin: POS devices'
+      summary: List POS devices
+      operationId: listPOSDevices
+      security:
+      - bearerAuth: []
+      description: |-
+        POS devices with their bus, ordered by id. The API key is never listed.
+
+        Requires an access token with role `admin` (401 without a valid token, 403 otherwise). Every admin answer is `Cache-Control: no-store`.
+      parameters:
+      - $ref: '#/components/parameters/Page'
+      - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: A page of devices.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/POSDeviceList'
+              examples:
+                page:
+                  value:
+                    items:
+                    - id: 1
+                      device_code: T17-SMOKE
+                      bus_id: 1
+                      plate_number: T17-SMOKE
+                      status: active
+                      locked_at: null
+                      lock_reason: null
+                      created_at: '2026-12-23T01:51:14.105654Z'
+                      updated_at: '2026-12-23T01:51:14.105654Z'
+                    page: 1
+                    page_size: 1
+                    total: 3
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '400':
+          description: Invalid `page` or `page_size`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                e:
+                  value:
+                    error:
+                      code: VALIDATION_ERROR
+                      message: page_size must be between 1 and 100
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/admin/pos-devices/{id}/lock:
+    post:
+      tags:
+      - 'Admin: POS devices'
+      summary: Lock a POS device
+      operationId: lockPOSDevice
+      security:
+      - bearerAuth: []
+      description: |-
+        Sets `status = locked`, `locked_at` and `lock_reason`. pos-api is designed to reject a locked device before touching any ticket, within `POS_CACHE_TTL` (5 s); that check belongs to the scan endpoint (T19, not implemented yet).
+
+        Requires an access token with role `admin` (401 without a valid token, 403 otherwise). Every admin answer is `Cache-Control: no-store`.
+      parameters:
+      - name: id
+        in: path
+        required: true
+        description: POS device id (positive integer; anything else is 404 POS_DEVICE_NOT_FOUND).
+        schema:
+          type: integer
+          format: int64
+          minimum: 1
+        example: 3
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LockPOSDeviceRequest'
+            example:
+              reason: Reported stolen
+      responses:
+        '200':
+          description: Locked device.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/POSDevice'
+              examples:
+                locked:
+                  value:
+                    id: 3
+                    device_code: POS-DOC-9BB3
+                    bus_id: 4
+                    plate_number: 51B-442.14
+                    status: locked
+                    locked_at: '2026-12-23T02:30:00.929295Z'
+                    lock_reason: Reported stolen
+                    created_at: '2026-12-23T02:30:00.887811Z'
+                    updated_at: '2026-12-23T02:30:00.929295Z'
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '400':
+          description: Invalid reason.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                pos_lock_400:
+                  summary: VALIDATION_ERROR
+                  value:
+                    error:
+                      code: VALIDATION_ERROR
+                      message: reason must be 1-200 characters
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '404':
+          description: Unknown device.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                pos_lock_404:
+                  summary: POS_DEVICE_NOT_FOUND
+                  value:
+                    error:
+                      code: POS_DEVICE_NOT_FOUND
+                      message: POS device not found
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/admin/pos-devices/{id}/unlock:
+    post:
+      tags:
+      - 'Admin: POS devices'
+      summary: Unlock a POS device
+      operationId: unlockPOSDevice
+      security:
+      - bearerAuth: []
+      description: |-
+        Sets `status = active` and clears `locked_at` and `lock_reason`. No request body.
+
+        Requires an access token with role `admin` (401 without a valid token, 403 otherwise). Every admin answer is `Cache-Control: no-store`.
+      parameters:
+      - name: id
+        in: path
+        required: true
+        description: POS device id (positive integer; anything else is 404 POS_DEVICE_NOT_FOUND).
+        schema:
+          type: integer
+          format: int64
+          minimum: 1
+        example: 3
+      responses:
+        '200':
+          description: Active device.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/POSDevice'
+              examples:
+                active:
+                  value:
+                    id: 3
+                    device_code: POS-DOC-9BB3
+                    bus_id: 4
+                    plate_number: 51B-442.14
+                    status: active
+                    locked_at: null
+                    lock_reason: null
+                    created_at: '2026-12-23T02:30:00.887811Z'
+                    updated_at: '2026-12-23T02:30:00.936165Z'
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '404':
+          description: Unknown device.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                pos_lock_404:
+                  summary: POS_DEVICE_NOT_FOUND
+                  value:
+                    error:
+                      code: POS_DEVICE_NOT_FOUND
+                      message: POS device not found
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /internal/payments/webhook:
+    post:
+      tags:
+      - 'Internal: Payment webhook'
+      summary: Payment result notification (like VNPay IPN)
+      operationId: paymentWebhook
+      servers:
+      - url: http://app-api:8080
+        description: app-api on the docker network (nginx does not route /internal/)
+      security:
+      - paysimSignature: []
+        paysimTimestamp: []
+      description: |-
+        Called by payment-sim for each **new** charge (succeeded or failed), about 2 s after it is recorded, with retries (5 attempts, exponential backoff from 1 s, capped at 1 min) on network errors and non-2xx answers. Delivery is at least once, so the handler is idempotent.
+
+        The signature is checked **before** the body is parsed: `X-Paysim-Signature: v1=<hex HMAC-SHA256(PAYMENT_WEBHOOK_SECRET, timestamp + "." + raw body)>`, and the timestamp must be within 5 minutes of the server clock.
+
+        The charge is applied through the same `ApplyCharge`/`markPaid` as the direct response and the reconciler. Body limit 16 KiB.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Charge'
+            example:
+              merchant_ref: 01a2a0bb-e27c-7ed6-9f9a-3ec0c5d101a6
+              gateway_ref: <gateway transaction id>
+              amount: 7000
+              status: succeeded
+              created_at: '2026-12-23T02:29:57.51Z'
+      responses:
+        '204':
+          description: Applied, already settled, or amount mismatch (logged; a retry would not change it).
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '400':
+          description: Body is not a charge, or merchant_ref is not an order id.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                e:
+                  value:
+                    error:
+                      code: BAD_REQUEST
+                      message: merchant_ref is not an order id
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '401':
+          description: Bad or missing signature, or timestamp more than 5 minutes off.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                sig:
+                  summary: INVALID_SIGNATURE
+                  value:
+                    error:
+                      code: INVALID_SIGNATURE
+                      message: webhook signature is missing or invalid
+                exp:
+                  summary: SIGNATURE_EXPIRED
+                  value:
+                    error:
+                      code: SIGNATURE_EXPIRED
+                      message: webhook timestamp is too far from the server clock
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '404':
+          description: No order with this id.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                e:
+                  value:
+                    error:
+                      code: ORDER_NOT_FOUND
+                      message: order not found
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '413':
+          description: Body over 16 KiB.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                e:
+                  value:
+                    error:
+                      code: PAYLOAD_TOO_LARGE
+                      message: webhook body is too large
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /charges:
+    post:
+      tags:
+      - Payment gateway (payment-sim)
+      summary: Charge (fake gateway)
+      operationId: createCharge
+      servers:
+      - url: http://payment-sim:8090
+        description: payment-sim on the docker network (not exposed through nginx)
+      security: []
+      description: |-
+        Development stand-in for a payment gateway, called by app-api. **Idempotent on `merchant_ref`:** a known merchant_ref returns the stored charge at once (whatever `X-Sim-Outcome` says); only a new one draws an outcome. Concurrent first requests are settled by the primary key.
+
+        A declined card is still **200** with `status: failed`: the HTTP status says the gateway answered, the body says what it decided.
+
+        | Outcome | Behaviour |
+        |---|---|
+        | success | record a succeeded charge, answer it |
+        | fail | record a failed charge, answer it |
+        | timeout_before | hang `PAYSIM_HANG` (10 s), record nothing, 504 |
+        | timeout_after | record a succeeded charge, then hang (the app does not learn the result) |
+
+        Without the header the outcome is drawn from the `PAYSIM_RATE_*` settings.
+      parameters:
+      - name: X-Sim-Outcome
+        in: header
+        required: false
+        description: Forces the outcome of a new merchant_ref.
+        schema:
+          type: string
+          enum:
+          - success
+          - fail
+          - timeout_before
+          - timeout_after
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChargeRequest'
+            example:
+              merchant_ref: 01a2a0bb-e27c-7ed6-9f9a-3ec0c5d101a6
+              amount: 7000
+      responses:
+        '200':
+          description: The gateway decided (succeeded or failed).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Charge'
+              examples:
+                succeeded:
+                  value:
+                    merchant_ref: 01a2a0bb-e27c-7ed6-9f9a-3ec0c5d101a6
+                    gateway_ref: <gateway transaction id>
+                    amount: 7000
+                    status: succeeded
+                    created_at: '2026-12-23T02:29:57.51Z'
+                failed:
+                  value:
+                    merchant_ref: 01a2a0bb-e27c-7ed6-9f9a-3ec0c5d101a6
+                    gateway_ref: <gateway transaction id>
+                    amount: 7000
+                    status: failed
+                    created_at: '2026-12-23T02:29:57.51Z'
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '400':
+          description: Invalid body or unknown X-Sim-Outcome (new merchant_ref only).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                v:
+                  summary: VALIDATION_ERROR
+                  value:
+                    error:
+                      code: VALIDATION_ERROR
+                      message: amount must be greater than zero
+                o:
+                  summary: UNKNOWN_SIM_OUTCOME
+                  value:
+                    error:
+                      code: UNKNOWN_SIM_OUTCOME
+                      message: X-Sim-Outcome must be one of success, fail, timeout_before, timeout_after
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '409':
+          description: Known merchant_ref with another amount.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                e:
+                  value:
+                    error:
+                      code: MERCHANT_REF_REUSED
+                      message: merchant_ref was already charged with a different amount
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '504':
+          description: Simulated hang, or the client gave up.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                e:
+                  value:
+                    error:
+                      code: GATEWAY_TIMEOUT
+                      message: the gateway did not complete the request in time
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /charges/{merchant_ref}:
+    get:
+      tags:
+      - Payment gateway (payment-sim)
+      summary: Query a charge (like VNPay queryDr)
+      operationId: getCharge
+      servers:
+      - url: http://payment-sim:8090
+        description: payment-sim on the docker network (not exposed through nginx)
+      security: []
+      description: Used by the app-api reconciler. 404 `CHARGE_NOT_FOUND` means the gateway never recorded the charge, so
+        the merchant may expire the order (after 15 minutes). Any other 404 (proxy, wrong path) must be treated as a network
+        error.
+      parameters:
+      - name: merchant_ref
+        in: path
+        required: true
+        schema:
+          type: string
+          maxLength: 64
+        example: 01a2a0bb-e27c-7ed6-9f9a-3ec0c5d101a6
+      responses:
+        '200':
+          description: Stored charge.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Charge'
+              examples:
+                c:
+                  value:
+                    merchant_ref: 01a2a0bb-e27c-7ed6-9f9a-3ec0c5d101a6
+                    gateway_ref: <gateway transaction id>
+                    amount: 7000
+                    status: succeeded
+                    created_at: '2026-12-23T02:29:57.51Z'
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '404':
+          description: Never recorded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                e:
+                  value:
+                    error:
+                      code: CHARGE_NOT_FOUND
+                      message: no charge with this merchant_ref
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '500':
+          $ref: '#/components/responses/InternalError'
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: v1.<payload>.<hmac>
+      description: Access token from /auth/login or /auth/refresh. Expired tokens answer 401 TOKEN_EXPIRED.
+    paysimSignature:
+      type: apiKey
+      in: header
+      name: X-Paysim-Signature
+      description: '`v1=<hex HMAC-SHA256(PAYMENT_WEBHOOK_SECRET, timestamp + "." + body)>`'
+    paysimTimestamp:
+      type: apiKey
+      in: header
+      name: X-Paysim-Timestamp
+      description: Unix seconds used in the signature; must be within 5 minutes of the receiver's clock.
+  headers:
+    XRequestID:
+      description: Request id for log lookup.
+      schema:
+        type: string
+    CacheControlNoStore:
+      description: 'Not cacheable: credentials or per-user, time-dependent data.'
+      schema:
+        type: string
+        enum:
+        - no-store
+    CacheControlPrivate60:
+      description: Private cache for 60 s (data changes only when gtfs-import runs).
+      schema:
+        type: string
+        enum:
+        - private, max-age=60
+    RetryAfter1:
+      description: Seconds to wait.
+      schema:
+        type: integer
+        enum:
+        - 1
+    RetryAfter3:
+      description: Seconds before polling GET /orders/{id}.
+      schema:
+        type: integer
+        enum:
+        - 3
+  parameters:
+    Page:
+      name: page
+      in: query
+      required: false
+      description: Page number from 1. Default 1.
+      schema:
+        type: integer
+        minimum: 1
+        default: 1
+    PageSize:
+      name: page_size
+      in: query
+      required: false
+      description: Items per page, 1–100. Default 20.
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 20
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: 1–64 printable ASCII characters (0x21–0x7E), scoped per user. Generate one per purchase (a UUID) and reuse
+        it on every retry of that purchase.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 64
+      example: 3f6c1a52-8a1e-4c55-9d2e-6b7a0f2b9c11
+  responses:
+    Unauthorized:
+      description: 'Missing, invalid or expired access token. Carries `WWW-Authenticate: Bearer realm="api"`. `TOKEN_EXPIRED`
+        tells the client to call /auth/refresh.'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            unauth_401:
+              summary: UNAUTHORIZED
+              value:
+                error:
+                  code: UNAUTHORIZED
+                  message: missing bearer token
+            badtoken_401:
+              summary: UNAUTHORIZED
+              value:
+                error:
+                  code: UNAUTHORIZED
+                  message: invalid access token
+      headers:
+        WWW-Authenticate:
+          schema:
+            type: string
+          example: Bearer realm="api"
+        X-Request-ID:
+          $ref: '#/components/headers/XRequestID'
+    Forbidden:
+      description: The access token is valid but its role is not `admin`.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            admin_403:
+              summary: FORBIDDEN
+              value:
+                error:
+                  code: FORBIDDEN
+                  message: this endpoint needs the admin role
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/XRequestID'
+    BadRequestBody:
+      description: The body is not a single valid JSON object, has an unknown field or a field of the wrong type (`BAD_REQUEST`),
+        or a field fails validation (`VALIDATION_ERROR`).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            unknown_field:
+              summary: BAD_REQUEST
+              value:
+                error:
+                  code: BAD_REQUEST
+                  message: unknown field "role"
+            validation:
+              summary: VALIDATION_ERROR
+              value:
+                error:
+                  code: VALIDATION_ERROR
+                  message: email is not a valid address
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/XRequestID'
+    UnsupportedMediaType:
+      description: Content-Type is set and is not application/json.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            e:
+              value:
+                error:
+                  code: UNSUPPORTED_MEDIA_TYPE
+                  message: Content-Type must be application/json
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/XRequestID'
+    PayloadTooLarge:
+      description: Body over HTTP_MAX_BODY_BYTES (default 1 MiB).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            e:
+              value:
+                error:
+                  code: PAYLOAD_TOO_LARGE
+                  message: request body is too large
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/XRequestID'
+    InternalError:
+      description: Unexpected error. Details are logged with the request id, never returned.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            e:
+              value:
+                error:
+                  code: INTERNAL_ERROR
+                  message: internal server error
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/XRequestID'
+  schemas:
+    Error:
+      type: object
+      required:
+      - error
+      description: Standard error body of every endpoint. `code` is stable UPPER_SNAKE_CASE for clients; `message` is for
+        people and may change.
+      properties:
+        error:
+          type: object
+          required:
+          - code
+          - message
+          properties:
+            code:
+              type: string
+              example: VALIDATION_ERROR
+            message:
+              type: string
+              example: page_size must be between 1 and 100
+    Health:
+      type: object
+      required:
+      - status
+      properties:
+        status:
+          type: string
+          enum:
+          - ok
+          - ready
+    RegisterRequest:
+      type: object
+      required:
+      - email
+      - password
+      - full_name
+      additionalProperties: false
+      properties:
+        email:
+          type: string
+          format: email
+          maxLength: 254
+          description: Trimmed and lowercased before storing. Must be a bare address (no display name) whose domain contains
+            a dot.
+          example: user@example.com
+        password:
+          type: string
+          format: password
+          minLength: 8
+          maxLength: 72
+          description: 8–72 characters (Unicode code points), valid UTF-8, not only spaces. Hashed with argon2id.
+          example: correct-horse-1
+        full_name:
+          type: string
+          minLength: 1
+          maxLength: 100
+          description: Runs of whitespace are collapsed to one space; 1–100 characters after that.
+          example: Nguyen Van A
+    LoginRequest:
+      type: object
+      required:
+      - email
+      - password
+      additionalProperties: false
+      properties:
+        email:
+          type: string
+          format: email
+          example: user@example.com
+        password:
+          type: string
+          format: password
+          example: correct-horse-1
+    RefreshTokenRequest:
+      type: object
+      required:
+      - refresh_token
+      additionalProperties: false
+      properties:
+        refresh_token:
+          type: string
+          example: <43-character base64url refresh token>
+    User:
+      type: object
+      required:
+      - id
+      - email
+      - full_name
+      - role
+      - created_at
+      properties:
+        id:
+          type: integer
+          format: int64
+          example: 14
+        email:
+          type: string
+          format: email
+        full_name:
+          type: string
+        role:
+          type: string
+          enum:
+          - user
+          - admin
+        created_at:
+          type: string
+          format: date-time
+    Session:
+      type: object
+      required:
+      - access_token
+      - token_type
+      - expires_in
+      - refresh_token
+      - refresh_expires_in
+      - user
+      properties:
+        access_token:
+          type: string
+          description: '`v1.<base64url payload>.<base64url HMAC-SHA256>`; payload carries `sub` (user id), `role`, `iat`,
+            `exp`. Verified without a database query.'
+        token_type:
+          type: string
+          enum:
+          - Bearer
+        expires_in:
+          type: integer
+          description: Access token lifetime in seconds (`AUTH_ACCESS_TTL`, default 900).
+          example: 900
+        refresh_token:
+          type: string
+          description: '32 random bytes, base64url. Single use: each refresh returns a new one and revokes the old one.'
+        refresh_expires_in:
+          type: integer
+          description: Refresh token lifetime in seconds (`AUTH_REFRESH_TTL`, default 2592000 = 30 days).
+          example: 2592000
+        user:
+          $ref: '#/components/schemas/User'
+    Fare:
+      type: object
+      required:
+      - amount
+      - currency
+      properties:
+        amount:
+          type: integer
+          format: int64
+          description: Minor units (VND has none).
+          example: 7000
+        currency:
+          type: string
+          minLength: 3
+          maxLength: 3
+          example: VND
+    ServiceHours:
+      type: object
+      nullable: true
+      required:
+      - start
+      - end
+      description: Null when GTFS gives no times. `HH:MM` (or `HH:MM:SS` when seconds are set); hours may exceed 23 for trips
+        after midnight, e.g. `24:30`.
+      properties:
+        start:
+          type: string
+          pattern: ^\d{2,}:\d{2}(:\d{2})?$
+          example: 05:00
+        end:
+          type: string
+          pattern: ^\d{2,}:\d{2}(:\d{2})?$
+          example: '21:00'
+    Route:
+      type: object
+      required:
+      - id
+      - code
+      - name
+      - fare
+      - service_hours
+      properties:
+        id:
+          type: integer
+          format: int64
+        code:
+          type: string
+          description: Displayed route code (GTFS route_short_name).
+        name:
+          type: string
+        fare:
+          $ref: '#/components/schemas/Fare'
+        service_hours:
+          $ref: '#/components/schemas/ServiceHours'
+    RouteList:
+      type: object
+      required:
+      - items
+      - page
+      - page_size
+      - total
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Route'
+        page:
+          type: integer
+        page_size:
+          type: integer
+        total:
+          type: integer
+          description: Number of matching routes.
+    RouteStop:
+      type: object
+      required:
+      - sequence
+      - id
+      - name
+      - address
+      - lat
+      - lon
+      properties:
+        sequence:
+          type: integer
+          minimum: 1
+          description: Position in the direction, contiguous from 1.
+        id:
+          type: integer
+          format: int64
+          description: Stop id.
+        name:
+          type: string
+        address:
+          type: string
+          nullable: true
+        lat:
+          type: number
+          format: double
+        lon:
+          type: number
+          format: double
+    Direction:
+      type: object
+      required:
+      - direction
+      - from
+      - to
+      - stops
+      properties:
+        direction:
+          type: integer
+          enum:
+          - 0
+          - 1
+          description: 'GTFS direction_id: 0 outbound, 1 inbound.'
+        from:
+          type: string
+          description: Name of the first stop.
+        to:
+          type: string
+          description: Name of the last stop.
+        stops:
+          type: array
+          items:
+            $ref: '#/components/schemas/RouteStop'
+    RouteDetail:
+      allOf:
+      - $ref: '#/components/schemas/Route'
+      - type: object
+        required:
+        - directions
+        properties:
+          directions:
+            type: array
+            description: Only the directions that exist, in direction order.
+            items:
+              $ref: '#/components/schemas/Direction'
+    Stop:
+      type: object
+      required:
+      - id
+      - name
+      - address
+      - lat
+      - lon
+      properties:
+        id:
+          type: integer
+          format: int64
+        name:
+          type: string
+        address:
+          type: string
+          nullable: true
+          description: From GTFS stop_desc; null when absent.
+        lat:
+          type: number
+          format: double
+        lon:
+          type: number
+          format: double
+    StopList:
+      type: object
+      required:
+      - items
+      - page
+      - page_size
+      - total
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Stop'
+        page:
+          type: integer
+        page_size:
+          type: integer
+        total:
+          type: integer
+    NearbyStop:
+      allOf:
+      - $ref: '#/components/schemas/Stop'
+      - type: object
+        required:
+        - distance_m
+        properties:
+          distance_m:
+            type: integer
+            description: Distance from the query point in metres, rounded.
+    NearbyStopList:
+      type: object
+      required:
+      - items
+      - radius_m
+      - limit
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/NearbyStop'
+        radius_m:
+          type: number
+          description: Radius used (the default when omitted).
+        limit:
+          type: integer
+          description: Limit used.
+    StopRoute:
+      type: object
+      required:
+      - id
+      - code
+      - name
+      - directions
+      properties:
+        id:
+          type: integer
+          format: int64
+        code:
+          type: string
+        name:
+          type: string
+        directions:
+          type: array
+          items:
+            type: integer
+            enum:
+            - 0
+            - 1
+          description: Directions of the route that call at this stop.
+    StopDetail:
+      allOf:
+      - $ref: '#/components/schemas/Stop'
+      - type: object
+        required:
+        - routes
+        properties:
+          routes:
+            type: array
+            items:
+              $ref: '#/components/schemas/StopRoute'
+            description: Routes serving the stop, in natural code order.
+    CreateOrderRequest:
+      type: object
+      required:
+      - route_id
+      additionalProperties: false
+      properties:
+        route_id:
+          type: integer
+          format: int64
+          minimum: 1
+          example: 1
+    Order:
+      type: object
+      required:
+      - id
+      - status
+      - route_id
+      - amount
+      - currency
+      - created_at
+      - paid_at
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: UUIDv7; also the gateway's merchant_ref.
+        status:
+          type: string
+          enum:
+          - pending
+          - paid
+          - failed
+          - expired
+        route_id:
+          type: integer
+          format: int64
+        amount:
+          type: integer
+          format: int64
+          description: Fare at purchase time.
+        currency:
+          type: string
+        failure_reason:
+          type: string
+          description: Present only when the gateway gave a reason (failed orders).
+        created_at:
+          type: string
+          format: date-time
+        paid_at:
+          type: string
+          format: date-time
+          nullable: true
+    TicketStatus:
+      type: string
+      enum:
+      - unused
+      - used
+      - expired
+      description: 'Derived when the response is built: `used` when `used_at` is set, else `expired` when `expires_at` <=
+        now, else `unused`.'
+    OrderTicket:
+      type: object
+      description: Ticket as embedded in order responses (route by id only).
+      required:
+      - id
+      - status
+      - route_id
+      - price
+      - currency
+      - issued_at
+      - expires_at
+      - used_at
+      properties:
+        id:
+          type: string
+          format: uuid
+        status:
+          $ref: '#/components/schemas/TicketStatus'
+        route_id:
+          type: integer
+          format: int64
+        price:
+          type: integer
+          format: int64
+        currency:
+          type: string
+        issued_at:
+          type: string
+          format: date-time
+        expires_at:
+          type: string
+          format: date-time
+          description: issued_at + TICKET_TTL (default 168h).
+        used_at:
+          type: string
+          format: date-time
+          nullable: true
+    OrderResult:
+      type: object
+      required:
+      - order
+      description: Body of every order response. `ticket`, `qr_content` and `qr_png_base64` appear once the order is paid
+        (the QR only while the ticket is unused and not expired). `error` appears on 402 answers of POST /orders.
+      properties:
+        error:
+          type: object
+          required:
+          - code
+          - message
+          properties:
+            code:
+              type: string
+              example: VALIDATION_ERROR
+            message:
+              type: string
+              example: page_size must be between 1 and 100
+        order:
+          $ref: '#/components/schemas/Order'
+        ticket:
+          $ref: '#/components/schemas/OrderTicket'
+        qr_content:
+          type: string
+          description: 'Signed QR string, 115 characters: `BT1.<base64url payload>.<base64url Ed25519 signature>`.'
+        qr_png_base64:
+          type: string
+          description: PNG of the QR (320×320, medium error correction), standard base64 (examples are truncated).
+    TicketRoute:
+      type: object
+      required:
+      - id
+      - code
+      - name
+      properties:
+        id:
+          type: integer
+          format: int64
+        code:
+          type: string
+        name:
+          type: string
+    Ticket:
+      type: object
+      required:
+      - id
+      - order_id
+      - status
+      - route
+      - price
+      - currency
+      - issued_at
+      - expires_at
+      - used_at
+      properties:
+        id:
+          type: string
+          format: uuid
+        order_id:
+          type: string
+          format: uuid
+        status:
+          $ref: '#/components/schemas/TicketStatus'
+        route:
+          $ref: '#/components/schemas/TicketRoute'
+        price:
+          type: integer
+          format: int64
+        currency:
+          type: string
+        issued_at:
+          type: string
+          format: date-time
+        expires_at:
+          type: string
+          format: date-time
+        used_at:
+          type: string
+          format: date-time
+          nullable: true
+    TicketList:
+      type: object
+      required:
+      - items
+      - next_cursor
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Ticket'
+        next_cursor:
+          type: string
+          nullable: true
+          description: Opaque cursor for the next page; null on the last page.
+    TicketQR:
+      type: object
+      required:
+      - qr_content
+      - qr_png_base64
+      properties:
+        qr_content:
+          type: string
+          description: 'Signed QR string, 115 characters: `BT1.<base64url payload>.<base64url Ed25519 signature>`.'
+        qr_png_base64:
+          type: string
+          description: PNG of the QR (320×320, medium error correction), standard base64 (examples are truncated).
+    CreateBusRequest:
+      type: object
+      required:
+      - plate_number
+      additionalProperties: false
+      properties:
+        plate_number:
+          type: string
+          minLength: 1
+          maxLength: 20
+          description: Trimmed and upper-cased; 1–20 characters, no control characters. Unique.
+          example: 51b-442.14
+    BusAssignment:
+      type: object
+      nullable: true
+      required:
+      - route_id
+      - route_code
+      - route_name
+      - started_at
+      - created_by
+      properties:
+        route_id:
+          type: integer
+          format: int64
+        route_code:
+          type: string
+        route_name:
+          type: string
+        started_at:
+          type: string
+          format: date-time
+        created_by:
+          type: integer
+          format: int64
+          description: Admin user id.
+    Bus:
+      type: object
+      required:
+      - id
+      - plate_number
+      - status
+      - created_at
+      - assignment
+      - pos_device_code
+      properties:
+        id:
+          type: integer
+          format: int64
+        plate_number:
+          type: string
+        status:
+          type: string
+          enum:
+          - active
+          - inactive
+        created_at:
+          type: string
+          format: date-time
+        assignment:
+          $ref: '#/components/schemas/BusAssignment'
+        pos_device_code:
+          type: string
+          nullable: true
+          description: Code of the POS device installed on the bus, if any.
+    BusList:
+      type: object
+      required:
+      - items
+      - page
+      - page_size
+      - total
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Bus'
+        page:
+          type: integer
+        page_size:
+          type: integer
+        total:
+          type: integer
+    AssignBusRequest:
+      type: object
+      required:
+      - route_id
+      additionalProperties: false
+      properties:
+        route_id:
+          type: integer
+          format: int64
+          minimum: 1
+          example: 1
+    AssignmentReply:
+      type: object
+      required:
+      - bus_id
+      - route_id
+      - route_code
+      - route_name
+      - started_at
+      - created_by
+      properties:
+        bus_id:
+          type: integer
+          format: int64
+        route_id:
+          type: integer
+          format: int64
+        route_code:
+          type: string
+        route_name:
+          type: string
+        started_at:
+          type: string
+          format: date-time
+        created_by:
+          type: integer
+          format: int64
+          description: Admin user id.
+    CreatePOSDeviceRequest:
+      type: object
+      required:
+      - device_code
+      additionalProperties: false
+      properties:
+        device_code:
+          type: string
+          pattern: ^[A-Za-z0-9_-]{1,32}$
+          description: Case-sensitive, unique.
+          example: POS-001
+        bus_id:
+          type: integer
+          format: int64
+          nullable: true
+          description: Bus to install the device on; optional. A bus holds at most one device.
+          example: 4
+    POSDevice:
+      type: object
+      required:
+      - id
+      - device_code
+      - bus_id
+      - plate_number
+      - status
+      - locked_at
+      - lock_reason
+      - created_at
+      - updated_at
+      properties:
+        id:
+          type: integer
+          format: int64
+        device_code:
+          type: string
+        bus_id:
+          type: integer
+          format: int64
+          nullable: true
+        plate_number:
+          type: string
+          nullable: true
+          description: Plate of the bus, if attached.
+        status:
+          type: string
+          enum:
+          - active
+          - locked
+        locked_at:
+          type: string
+          format: date-time
+          nullable: true
+        lock_reason:
+          type: string
+          nullable: true
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    CreatedPOSDevice:
+      allOf:
+      - $ref: '#/components/schemas/POSDevice'
+      - type: object
+        required:
+        - api_key
+        properties:
+          api_key:
+            type: string
+            description: 32 random bytes, base64url. Returned only here; the server stores its SHA-256.
+    POSDeviceList:
+      type: object
+      required:
+      - items
+      - page
+      - page_size
+      - total
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/POSDevice'
+        page:
+          type: integer
+        page_size:
+          type: integer
+        total:
+          type: integer
+    LockPOSDeviceRequest:
+      type: object
+      required:
+      - reason
+      additionalProperties: false
+      properties:
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 200
+          description: Trimmed; 1–200 characters, no control characters.
+          example: Reported stolen
+    ChargeRequest:
+      type: object
+      required:
+      - merchant_ref
+      - amount
+      additionalProperties: false
+      properties:
+        merchant_ref:
+          type: string
+          minLength: 1
+          maxLength: 64
+          description: The merchant's order id (orders.id). Idempotency key of the gateway.
+          example: 01a2a0bb-e27c-7ed6-9f9a-3ec0c5d101a6
+        amount:
+          type: integer
+          format: int64
+          minimum: 1
+          example: 7000
+    Charge:
+      type: object
+      required:
+      - merchant_ref
+      - gateway_ref
+      - amount
+      - status
+      - created_at
+      properties:
+        merchant_ref:
+          type: string
+        gateway_ref:
+          type: string
+          description: Transaction id generated by the gateway.
+        amount:
+          type: integer
+          format: int64
+        status:
+          type: string
+          enum:
+          - succeeded
+          - failed
+        created_at:
+          type: string
+          format: date-time

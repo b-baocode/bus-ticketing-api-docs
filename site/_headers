@@ -1,0 +1,9 @@
+# Response headers for Netlify and Cloudflare Pages (GitHub Pages ignores this file).
+/*
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: no-referrer
+  X-Frame-Options: DENY
+  X-Robots-Tag: noindex, nofollow
+
+/openapi.*
+  Cache-Control: no-cache
