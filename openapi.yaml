@@ -10,7 +10,7 @@ info:
     | Module | Status |
     |---|---|
     | Auth, Routes, Stops, Orders, Tickets, payment webhook, payment-sim | Implemented and merged to `main` |
-    | Admin: Buses, Admin: POS devices | Implemented on branch `feature/18-admin-fleet` (task T18), **not merged yet** |
+    | Admin: Buses, Admin: POS devices | Implemented and merged to `main` (task T18, PR #50) |
     | POS scan `POST /pos/v1/scans` | Designed (design.md §4.5), **not implemented** (task T19); not in this file |
 
     **Services.** nginx (`localhost:8888` in compose) routes `/api/` to app-api and `/pos/` to pos-api, and never routes `/internal/`. payment-sim and the webhook are reachable only on the docker network.
@@ -42,9 +42,9 @@ tags:
 - name: Tickets
   description: The caller's tickets and their QR codes.
 - name: 'Admin: Buses'
-  description: Buses and their route assignments (role admin). Branch feature/18-admin-fleet, not merged.
+  description: Buses and their route assignments (role admin).
 - name: 'Admin: POS devices'
-  description: POS devices, API keys and locking (role admin). Branch feature/18-admin-fleet, not merged.
+  description: POS devices, API keys and locking (role admin).
 - name: 'Internal: Payment webhook'
   description: Signed callback from the payment gateway to app-api. Docker network only.
 - name: Payment gateway (payment-sim)
@@ -1597,7 +1597,7 @@ paths:
 
         Requires an access token with role `admin` (401 without a valid token, 403 otherwise). Every admin answer is `Cache-Control: no-store`.
       parameters:
-      - $ref: '#/components/parameters/Page'
+      - $ref: '#/components/parameters/AdminPage'
       - $ref: '#/components/parameters/PageSize'
       responses:
         '200':
@@ -1925,7 +1925,7 @@ paths:
 
         Requires an access token with role `admin` (401 without a valid token, 403 otherwise). Every admin answer is `Cache-Control: no-store`.
       parameters:
-      - $ref: '#/components/parameters/Page'
+      - $ref: '#/components/parameters/AdminPage'
       - $ref: '#/components/parameters/PageSize'
       responses:
         '200':
@@ -2479,6 +2479,16 @@ components:
       schema:
         type: integer
         minimum: 1
+        default: 1
+    AdminPage:
+      name: page
+      in: query
+      required: false
+      description: Page number from 1. Default 1. At most 1,000,000 (guards the OFFSET arithmetic).
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 1000000
         default: 1
     PageSize:
       name: page_size
