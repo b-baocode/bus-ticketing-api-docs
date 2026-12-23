@@ -11,9 +11,10 @@ on:
 permissions:
   contents: read
 
+# Never cancel a Pages deploy in progress on main; superseded PR runs may be cancelled.
 concurrency:
   group: docs-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:

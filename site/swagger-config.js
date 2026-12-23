@@ -44,7 +44,7 @@
     (build ? `<span class="build">${build}</span>` : "") +
     `<ul>${rows}</ul>` +
     (missing ? `<p>${esc(missing)}: not deployed yet, so no server is listed for them.</p>` : "") +
-    `<p>${tryNote} The payment webhook and payment-sim run only on the docker network and cannot be called from a browser.</p>`;
+    `<p>${tryNote} The payment webhook runs only on the docker network; payment-sim is on host loopback port 8090 without CORS, so neither can be called from this page.</p>`;
 
   window.ui = SwaggerUIBundle({
     spec,

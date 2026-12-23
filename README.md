@@ -68,9 +68,12 @@ site and any plain static server. Two ways to call the backend:
    A deployed site on `https://` calling `http://localhost` is also subject
    to the browser's private network access rules.
 
-The payment webhook (`/internal/payments/webhook`) and payment-sim
-(`/charges`) are reachable only on the docker network, so they are documented
-but cannot be called from a browser.
+The payment webhook (`/internal/payments/webhook`) is reachable only on the
+docker network. payment-sim is not behind nginx; docker compose publishes it
+on host loopback `127.0.0.1:8090` for manual tests with curl (it has no CORS
+either, so browsers block calls to it from this page). POS scans
+(`POST /pos/v1/scans`) authenticate with `X-POS-Device` plus the device's API
+key as a bearer token.
 
 To add a Staging or Production backend once it exists, add its real URL to
 `site/environments.js` and remove it from `API_DOCS_NOT_DEPLOYED`.

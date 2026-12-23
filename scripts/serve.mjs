@@ -44,7 +44,13 @@ function proxy(req, res) {
 }
 
 function serveStatic(req, res) {
-  const path = decodeURIComponent(new URL(req.url, "http://x").pathname);
+  let path;
+  try {
+    path = decodeURIComponent(new URL(req.url, "http://x").pathname);
+  } catch {
+    res.writeHead(400, { "content-type": types[".txt"] }).end("bad request\n");
+    return;
+  }
   if (path === "/proxy-env.js") {
     res.writeHead(200, { "content-type": types[".js"], "cache-control": "no-store" });
     res.end(

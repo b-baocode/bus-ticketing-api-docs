@@ -11,16 +11,16 @@ info:
     |---|---|
     | Auth, Routes, Stops, Orders, Tickets, payment webhook, payment-sim | Implemented and merged to `main` |
     | Admin: Buses, Admin: POS devices | Implemented and merged to `main` (task T18, PR #50) |
-    | POS scan `POST /pos/v1/scans` | Designed (design.md §4.5), **not implemented** (task T19); not in this file |
+    | POS scan `POST /pos/v1/scans` | Implemented and merged to `main` (task T19, PR #52); examples constructed from the code, not captured |
 
-    **Services.** nginx (`localhost:8888` in compose) routes `/api/` to app-api and `/pos/` to pos-api, and never routes `/internal/`. payment-sim and the webhook are reachable only on the docker network.
+    **Services.** nginx (`localhost:8888` in compose) routes `/api/` to app-api and `/pos/` to pos-api, and never routes `/internal/`. The webhook is reachable only on the docker network. payment-sim is not behind nginx; compose publishes it on host loopback `127.0.0.1:8090` for manual tests. When an upstream is down, nginx answers 503 `SERVICE_UNAVAILABLE` ("service temporarily unavailable") for any path.
 
-    **Authentication.** `Authorization: Bearer <access_token>` on every app-api endpoint except register, login and refresh. Access tokens last 15 minutes; refresh tokens 30 days and rotate on use. Admin endpoints also need role `admin` in the token, so a role change takes effect when the current token expires.
+    **Authentication.** `Authorization: Bearer <access_token>` on every app-api endpoint except register, login and refresh. pos-api authenticates devices instead: `X-POS-Device: <device code>` plus `Authorization: Bearer <device API key>`. Access tokens last 15 minutes; refresh tokens 30 days and rotate on use. Admin endpoints also need role `admin` in the token, so a role change takes effect when the current token expires.
 
     **Conventions.**
     - JSON UTF-8; times RFC 3339 in UTC; money as integers in minor units (VND).
-    - Errors: `{"error": {"code": "...", "message": "..."}}`. Unknown paths answer 404 `NOT_FOUND`, wrong methods 405 `METHOD_NOT_ALLOWED` with `Allow`.
-    - Request bodies must be a single JSON object; unknown fields are rejected (400 `BAD_REQUEST`). `Content-Type`, when set, must be `application/json` (415). Body limit 1 MiB (413).
+    - Errors: `{"error": {"code": "...", "message": "..."}}`. Unknown paths answer 404 `NOT_FOUND`, wrong methods 405 `METHOD_NOT_ALLOWED` with `Allow`. Exception: under `/api/v1/admin/` an admin guard answers every unmatched path or method with 401 (no valid token), 403 (not an admin) or 404 (admin), never 405, so non-admins cannot tell which admin paths exist.
+    - Request bodies must be a single JSON object; unknown fields are rejected (400 `BAD_REQUEST`). `Content-Type`, when set, must be `application/json` (415). Body limit 1 MiB (413 `PAYLOAD_TOO_LARGE` from the service; through nginx, whose `client_max_body_size` is also 1m, an oversized body gets nginx's own HTML 413 instead). The payment webhook is an exception (see its description).
     - Every response carries `X-Request-ID` (an incoming well-formed value is reused).
     - Resources the caller does not own answer 404, the same as missing ones.
     - Pagination: offset (`page`, `page_size`) for routes, stops and admin lists; keyset (`cursor`) for tickets.
@@ -45,10 +45,13 @@ tags:
   description: Buses and their route assignments (role admin).
 - name: 'Admin: POS devices'
   description: POS devices, API keys and locking (role admin).
+- name: 'POS: Scans'
+  description: Ticket scanning by POS devices on buses (pos-api).
 - name: 'Internal: Payment webhook'
-  description: Signed callback from the payment gateway to app-api. Docker network only.
+  description: Signed callback from the payment gateway to app-api. Docker network only (nginx does not route /internal/).
 - name: Payment gateway (payment-sim)
-  description: Fake payment gateway used in development and tests. Docker network only.
+  description: Fake payment gateway used in development and tests. Not routed by nginx; compose publishes it on host loopback
+    127.0.0.1:8090.
 - name: Health
   description: Liveness and readiness of app-api and pos-api.
 paths:
@@ -118,8 +121,7 @@ paths:
       summary: pos-api liveness
       operationId: posHealthz
       security: []
-      description: nginx maps `/pos/healthz` to pos-api `GET /healthz`. pos-api serves only the health endpoints so far; `POST
-        /pos/v1/scans` is designed (design.md §4.5) but not implemented (task T19).
+      description: nginx maps `/pos/healthz` to pos-api `GET /healthz`. pos-api also serves `POST /pos/v1/scans`.
       responses:
         '200':
           description: Process is alive.
@@ -1124,7 +1126,7 @@ paths:
         example: 01a2a0bb-e27c-7ed6-9f9a-3ec0c5d101a6
       responses:
         '200':
-          description: Current order state.
+          description: 'Current order state. While the order is `pending`, the answer also carries `Retry-After: 3`.'
           content:
             application/json:
               schema:
@@ -1173,6 +1175,8 @@ paths:
                       created_at: '2026-12-23T02:29:57.595875Z'
                       paid_at: null
           headers:
+            Retry-After:
+              $ref: '#/components/headers/RetryAfter3'
             X-Request-ID:
               $ref: '#/components/headers/XRequestID'
         '401':
@@ -1517,7 +1521,7 @@ paths:
       description: |-
         Creates an active bus. The plate is trimmed and upper-cased, so `51b-442.14` and `51B-442.14` are the same bus.
 
-        Requires an access token with role `admin` (401 without a valid token, 403 otherwise). Every admin answer is `Cache-Control: no-store`.
+        Requires an access token with role `admin` (401 without a valid token, 403 otherwise). Successful answers and handler errors carry `Cache-Control: no-store`; the 401/403 of the admin check do not.
       requestBody:
         required: true
         content:
@@ -1599,9 +1603,9 @@ paths:
       description: |-
         Buses with their current route assignment and POS device, ordered by id.
 
-        Requires an access token with role `admin` (401 without a valid token, 403 otherwise). Every admin answer is `Cache-Control: no-store`.
+        Requires an access token with role `admin` (401 without a valid token, 403 otherwise). Successful answers and handler errors carry `Cache-Control: no-store`; the 401/403 of the admin check do not.
       parameters:
-      - $ref: '#/components/parameters/AdminPage'
+      - $ref: '#/components/parameters/Page'
       - $ref: '#/components/parameters/PageSize'
       responses:
         '200':
@@ -1658,9 +1662,9 @@ paths:
       security:
       - bearerAuth: []
       description: |-
-        In one transaction, ends the bus's current assignment (`ended_at = now()`) and opens a new one for the route. The partial unique index `bus_assignments_one_active_per_bus` guarantees at most one open assignment per bus. `created_by` is the calling admin.
+        In one transaction, ends the bus's current assignment (`ended_at = now()`) and opens a new one for the route. The partial unique index `bus_assignments_one_active_per_bus` guarantees at most one open assignment per bus. `created_by` is the calling admin. Idempotent: if the bus is already on that route, the open assignment is returned unchanged (its original `started_at` and `created_by`) and no history row is added.
 
-        Requires an access token with role `admin` (401 without a valid token, 403 otherwise). Every admin answer is `Cache-Control: no-store`.
+        Requires an access token with role `admin` (401 without a valid token, 403 otherwise). Successful answers and handler errors carry `Cache-Control: no-store`; the 401/403 of the admin check do not.
       parameters:
       - name: id
         in: path
@@ -1757,7 +1761,7 @@ paths:
       description: |-
         Sets `ended_at = now()` on the bus's open assignment. The row is kept as history.
 
-        Requires an access token with role `admin` (401 without a valid token, 403 otherwise). Every admin answer is `Cache-Control: no-store`.
+        Requires an access token with role `admin` (401 without a valid token, 403 otherwise). Successful answers and handler errors carry `Cache-Control: no-store`; the 401/403 of the admin check do not.
       parameters:
       - name: id
         in: path
@@ -1815,7 +1819,7 @@ paths:
       description: |-
         Creates an active POS device, optionally installed on a bus. The server generates a random 32-byte `api_key`, **returns it in this response only** and stores its SHA-256 (`pos_devices.api_key_hash`).
 
-        Requires an access token with role `admin` (401 without a valid token, 403 otherwise). Every admin answer is `Cache-Control: no-store`.
+        Requires an access token with role `admin` (401 without a valid token, 403 otherwise). Successful answers and handler errors carry `Cache-Control: no-store`; the 401/403 of the admin check do not.
       requestBody:
         required: true
         content:
@@ -1927,9 +1931,9 @@ paths:
       description: |-
         POS devices with their bus, ordered by id. The API key is never listed.
 
-        Requires an access token with role `admin` (401 without a valid token, 403 otherwise). Every admin answer is `Cache-Control: no-store`.
+        Requires an access token with role `admin` (401 without a valid token, 403 otherwise). Successful answers and handler errors carry `Cache-Control: no-store`; the 401/403 of the admin check do not.
       parameters:
-      - $ref: '#/components/parameters/AdminPage'
+      - $ref: '#/components/parameters/Page'
       - $ref: '#/components/parameters/PageSize'
       responses:
         '200':
@@ -1989,9 +1993,9 @@ paths:
       security:
       - bearerAuth: []
       description: |-
-        Sets `status = locked`, `locked_at` and `lock_reason`. pos-api is designed to reject a locked device before touching any ticket, within `POS_CACHE_TTL` (5 s); that check belongs to the scan endpoint (T19, not implemented yet).
+        Sets `status = locked`, `locked_at` and `lock_reason`. pos-api then answers 403 `POS_LOCKED` to that device before touching any ticket, within `POS_CACHE_TTL` (default 5 s, its device cache). Locking an already locked device is a no-op 200 that keeps the first `locked_at` and `lock_reason`.
 
-        Requires an access token with role `admin` (401 without a valid token, 403 otherwise). Every admin answer is `Cache-Control: no-store`.
+        Requires an access token with role `admin` (401 without a valid token, 403 otherwise). Successful answers and handler errors carry `Cache-Control: no-store`; the 401/403 of the admin check do not.
       parameters:
       - name: id
         in: path
@@ -2085,9 +2089,9 @@ paths:
       security:
       - bearerAuth: []
       description: |-
-        Sets `status = active` and clears `locked_at` and `lock_reason`. No request body.
+        Sets `status = active` and clears `locked_at` and `lock_reason`. No request body. Unlocking an active device is a no-op 200.
 
-        Requires an access token with role `admin` (401 without a valid token, 403 otherwise). Every admin answer is `Cache-Control: no-store`.
+        Requires an access token with role `admin` (401 without a valid token, 403 otherwise). Successful answers and handler errors carry `Cache-Control: no-store`; the 401/403 of the admin check do not.
       parameters:
       - name: id
         in: path
@@ -2144,6 +2148,188 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '500':
           $ref: '#/components/responses/InternalError'
+  /pos/v1/scans:
+    post:
+      tags:
+      - 'POS: Scans'
+      summary: Scan a ticket QR code
+      operationId: createScan
+      security:
+      - posDevice: []
+        posApiKey: []
+      description: |-
+        Verifies the QR (Ed25519; pos-api holds only the public key) and uses the ticket in one transaction (design.md §4.5). Every decision, accepted or rejected, is **200** with `result`; HTTP errors are only for bad requests and authentication.
+
+        **Device check:** unknown device or wrong key → 401 `POS_UNAUTHORIZED` (no hint which); locked device → 403 `POS_LOCKED`. Device data is cached for `POS_CACHE_TTL` (default 5 s), so a lock or unlock takes effect within that time.
+
+        **Decision order:** the device must be on a bus with an open route assignment (`BUS_NOT_IN_SERVICE`); a bad or forged QR is `INVALID_QR` with no detail; then the single conditional `UPDATE tickets ... WHERE used_at IS NULL AND expires_at > now AND route_id = <bus route>` uses the ticket. Only when it updates nothing is the ticket read to explain why: `TICKET_ALREADY_USED`, `TICKET_EXPIRED`, `WRONG_ROUTE`, or `INVALID_QR` if no such ticket exists. Of two concurrent scans of one ticket exactly one is ACCEPTED.
+
+        **Idempotency:** `(device, request_id)` is stored in `scan_requests` with the answer. Resending the same `request_id` with the same QR replays the stored answer byte for byte with `Idempotent-Replayed: true`; with a different QR it is 409 `IDEMPOTENCY_KEY_REUSED`. `BUS_NOT_IN_SERVICE` and signature-level `INVALID_QR` answers are not stored, so a resend of those is evaluated again.
+
+        Examples are constructed from the code (`internal/scan`), not captured from the stack.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ScanRequest'
+            example:
+              request_id: 7f9c2a3e-1b4d-4c8e-9a6f-2d5e8b1c0a47
+              qr_content: BT1.<base64url payload>.<base64url Ed25519 signature>
+      responses:
+        '200':
+          description: Scan decided (ACCEPTED or REJECTED).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ScanResponse'
+              examples:
+                accepted:
+                  summary: ACCEPTED
+                  value:
+                    result: ACCEPTED
+                    message: Ticket accepted
+                    ticket:
+                      id: 01a2a0bb-e28d-7de0-9e43-8a9717ad76c0
+                      used_at: '2026-12-23T03:40:12.345678Z'
+                      expires_at: '2026-12-30T02:29:57.5Z'
+                      route:
+                        id: 1
+                        code: '1'
+                        name: Bến Thành - Bến xe buýt Chợ Lớn
+                already_used:
+                  summary: TICKET_ALREADY_USED
+                  value:
+                    result: REJECTED
+                    reason: TICKET_ALREADY_USED
+                    message: Ticket has already been used
+                    ticket:
+                      id: 01a2a0bb-e28d-7de0-9e43-8a9717ad76c0
+                      used_at: '2026-12-23T03:40:12.345678Z'
+                expired:
+                  summary: TICKET_EXPIRED
+                  value:
+                    result: REJECTED
+                    reason: TICKET_EXPIRED
+                    message: Ticket has expired
+                    ticket:
+                      id: 01a2a0bb-e28d-7de0-9e43-8a9717ad76c0
+                      expires_at: '2026-12-30T02:29:57.5Z'
+                wrong_route:
+                  summary: WRONG_ROUTE
+                  value:
+                    result: REJECTED
+                    reason: WRONG_ROUTE
+                    message: Ticket is for another route
+                    ticket:
+                      id: 01a2a0bb-e28d-7de0-9e43-8a9717ad76c0
+                      route:
+                        id: 1
+                        code: '1'
+                        name: Bến Thành - Bến xe buýt Chợ Lớn
+                invalid_qr:
+                  summary: INVALID_QR
+                  value:
+                    result: REJECTED
+                    reason: INVALID_QR
+                    message: Invalid QR code
+                not_in_service:
+                  summary: BUS_NOT_IN_SERVICE
+                  value:
+                    result: REJECTED
+                    reason: BUS_NOT_IN_SERVICE
+                    message: This POS device is not on a bus that runs a route
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+            Idempotent-Replayed:
+              $ref: '#/components/headers/IdempotentReplayed'
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '400':
+          description: Malformed JSON or unknown field (`BAD_REQUEST`), or a field fails validation (`VALIDATION_ERROR`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                request_id:
+                  summary: VALIDATION_ERROR
+                  value:
+                    error:
+                      code: VALIDATION_ERROR
+                      message: request_id must be a UUID
+                qr_missing:
+                  summary: VALIDATION_ERROR
+                  value:
+                    error:
+                      code: VALIDATION_ERROR
+                      message: qr_content is required
+                qr_long:
+                  summary: VALIDATION_ERROR
+                  value:
+                    error:
+                      code: VALIDATION_ERROR
+                      message: qr_content is too long
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '401':
+          description: Missing or malformed `X-POS-Device` / bearer key, unknown device or wrong key.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                e:
+                  summary: POS_UNAUTHORIZED
+                  value:
+                    error:
+                      code: POS_UNAUTHORIZED
+                      message: unknown POS device or wrong API key
+          headers:
+            WWW-Authenticate:
+              $ref: '#/components/headers/WWWAuthenticatePOS'
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '403':
+          description: The device is locked by an admin.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                e:
+                  summary: POS_LOCKED
+                  value:
+                    error:
+                      code: POS_LOCKED
+                      message: POS device is locked
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '409':
+          description: This `request_id` was already used by this device for a different QR code.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                e:
+                  summary: IDEMPOTENCY_KEY_REUSED
+                  value:
+                    error:
+                      code: IDEMPOTENCY_KEY_REUSED
+                      message: request_id was already used for a different QR code
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '500':
+          $ref: '#/components/responses/InternalError'
   /internal/payments/webhook:
     post:
       tags:
@@ -2157,6 +2343,8 @@ paths:
       - paysimSignature: []
         paysimTimestamp: []
       description: |-
+        **Exception to the global body rules:** the body is read raw for the signature and parsed with `json.Unmarshal`, so unknown fields are ignored and `Content-Type` is not checked.
+
         Called by payment-sim for each **new** charge (succeeded or failed), about 2 s after it is recorded, with retries (5 attempts, exponential backoff from 1 s, capped at 1 min) on network errors and non-2xx answers. Delivery is at least once, so the handler is idempotent.
 
         The signature is checked **before** the body is parsed: `X-Paysim-Signature: v1=<hex HMAC-SHA256(PAYMENT_WEBHOOK_SECRET, timestamp + "." + raw body)>`, and the timestamp must be within 5 minutes of the server clock.
@@ -2249,6 +2437,77 @@ paths:
               $ref: '#/components/headers/XRequestID'
         '500':
           $ref: '#/components/responses/InternalError'
+  /healthz:
+    get:
+      tags:
+      - Payment gateway (payment-sim)
+      summary: payment-sim liveness
+      operationId: paysimHealthz
+      servers:
+      - url: http://localhost:8090
+        description: payment-sim published by docker compose on host loopback 127.0.0.1:8090 (PAYSIM_HOST_PORT), for manual
+          tests; not routed by nginx
+      - url: http://payment-sim:8090
+        description: payment-sim on the docker network (as app-api calls it)
+      security: []
+      description: Standard health endpoint of payment-sim (same handler as app-api and pos-api).
+      responses:
+        '200':
+          description: Process is alive.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+              examples:
+                ok:
+                  value:
+                    status: ok
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+  /readyz:
+    get:
+      tags:
+      - Payment gateway (payment-sim)
+      summary: payment-sim readiness (database ping, 2 s)
+      operationId: paysimReadyz
+      servers:
+      - url: http://localhost:8090
+        description: payment-sim published by docker compose on host loopback 127.0.0.1:8090 (PAYSIM_HOST_PORT), for manual
+          tests; not routed by nginx
+      - url: http://payment-sim:8090
+        description: payment-sim on the docker network (as app-api calls it)
+      security: []
+      description: Standard health endpoint of payment-sim (same handler as app-api and pos-api).
+      responses:
+        '200':
+          description: Database answered within 2 s.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+              examples:
+                ready:
+                  value:
+                    status: ready
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '503':
+          description: Database not reachable.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                e:
+                  value:
+                    error:
+                      code: SERVICE_UNAVAILABLE
+                      message: database is not reachable
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
   /charges:
     post:
       tags:
@@ -2256,8 +2515,11 @@ paths:
       summary: Charge (fake gateway)
       operationId: createCharge
       servers:
+      - url: http://localhost:8090
+        description: payment-sim published by docker compose on host loopback 127.0.0.1:8090 (PAYSIM_HOST_PORT), for manual
+          tests; not routed by nginx
       - url: http://payment-sim:8090
-        description: payment-sim on the docker network (not exposed through nginx)
+        description: payment-sim on the docker network (as app-api calls it)
       security: []
       description: |-
         Development stand-in for a payment gateway, called by app-api. **Idempotent on `merchant_ref`:** a known merchant_ref returns the stored charge at once (whatever `X-Sim-Outcome` says); only a new one draws an outcome. Concurrent first requests are settled by the primary key.
@@ -2379,8 +2641,11 @@ paths:
       summary: Query a charge (like VNPay queryDr)
       operationId: getCharge
       servers:
+      - url: http://localhost:8090
+        description: payment-sim published by docker compose on host loopback 127.0.0.1:8090 (PAYSIM_HOST_PORT), for manual
+          tests; not routed by nginx
       - url: http://payment-sim:8090
-        description: payment-sim on the docker network (not exposed through nginx)
+        description: payment-sim on the docker network (as app-api calls it)
       security: []
       description: Used by the app-api reconciler. 404 `CHARGE_NOT_FOUND` means the gateway never recorded the charge, so
         the merchant may expire the order (after 15 minutes). Any other 404 (proxy, wrong path) must be treated as a network
@@ -2430,6 +2695,16 @@ paths:
           $ref: '#/components/responses/InternalError'
 components:
   securitySchemes:
+    posDevice:
+      type: apiKey
+      in: header
+      name: X-POS-Device
+      description: The POS device code (`^[A-Za-z0-9_-]{1,32}$`), as created by an admin.
+    posApiKey:
+      type: http
+      scheme: bearer
+      description: The device's API key (43-character base64url), shown once when the admin created the device. pos-api compares
+        SHA-256 hashes in constant time.
     bearerAuth:
       type: http
       scheme: bearer
@@ -2474,17 +2749,20 @@ components:
         type: integer
         enum:
         - 3
+    IdempotentReplayed:
+      description: '`true` when the answer is the stored answer of an earlier request with the same `request_id` and QR code.'
+      schema:
+        type: string
+        enum:
+        - 'true'
+    WWWAuthenticatePOS:
+      description: Set on every 401 from pos-api.
+      schema:
+        type: string
+        enum:
+        - Bearer realm="pos"
   parameters:
     Page:
-      name: page
-      in: query
-      required: false
-      description: Page number from 1. Default 1.
-      schema:
-        type: integer
-        minimum: 1
-        default: 1
-    AdminPage:
       name: page
       in: query
       required: false
@@ -3477,3 +3755,81 @@ components:
         created_at:
           type: string
           format: date-time
+    ScanRequest:
+      type: object
+      required:
+      - request_id
+      - qr_content
+      additionalProperties: false
+      properties:
+        request_id:
+          type: string
+          format: uuid
+          minLength: 36
+          maxLength: 36
+          description: Chosen by the POS for this scan attempt; resend the same value on retry. Canonical 36-character UUID
+            text.
+        qr_content:
+          type: string
+          maxLength: 1024
+          description: The scanned QR text exactly as read (format `BT1.<payload>.<signature>`).
+    ScanRoute:
+      type: object
+      required:
+      - id
+      - code
+      - name
+      properties:
+        id:
+          type: integer
+          format: int64
+        code:
+          type: string
+        name:
+          type: string
+    ScanTicket:
+      type: object
+      required:
+      - id
+      description: Present for ACCEPTED and for rejections about a real ticket; fields depend on the reason.
+      properties:
+        id:
+          type: string
+          format: uuid
+        used_at:
+          type: string
+          format: date-time
+          description: ACCEPTED (now) and TICKET_ALREADY_USED (first use).
+        expires_at:
+          type: string
+          format: date-time
+          description: ACCEPTED and TICKET_EXPIRED.
+        route:
+          allOf:
+          - $ref: '#/components/schemas/ScanRoute'
+          description: ACCEPTED (this bus's route) and WRONG_ROUTE (the ticket's route).
+    ScanResponse:
+      type: object
+      required:
+      - result
+      - message
+      properties:
+        result:
+          type: string
+          enum:
+          - ACCEPTED
+          - REJECTED
+        reason:
+          type: string
+          enum:
+          - BUS_NOT_IN_SERVICE
+          - INVALID_QR
+          - TICKET_ALREADY_USED
+          - TICKET_EXPIRED
+          - WRONG_ROUTE
+          description: Only when REJECTED.
+        message:
+          type: string
+          description: Text to show on the POS.
+        ticket:
+          $ref: '#/components/schemas/ScanTicket'
