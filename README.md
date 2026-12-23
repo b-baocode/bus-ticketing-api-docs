@@ -1,5 +1,7 @@
 # Bus Ticketing API documentation
 
+**Live site:** https://b-baocode.github.io/bus-ticketing-api-docs/ (GitHub Pages, deployed from `main` by `.github/workflows/docs.yml`)
+
 A static Swagger UI site for the Bus Ticketing API. It is separate from the Go
 backend: it needs no Go server to build or view, and deploying it never deploys
 the backend. Anyone with the URL can read every endpoint, request and response
