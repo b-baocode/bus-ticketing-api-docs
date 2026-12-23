@@ -369,6 +369,8 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/RefreshTokenRequest'
+            example:
+              refresh_token: <43-character base64url refresh token>
       responses:
         '200':
           description: New session tokens.
@@ -435,6 +437,8 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/RefreshTokenRequest'
+            example:
+              refresh_token: <43-character base64url refresh token>
       responses:
         '204':
           description: Revoked (or nothing to revoke).
